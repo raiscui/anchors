@@ -49,6 +49,9 @@ pub struct DynamicKeyedVectorCollect<K, V, E: Engine> {
 
     /// 当前生效的顺序（已过滤 invalid_keys）
     order_keys: Vec<K>,
+    /// 与当前 `vals` 严格对齐的已提交顺序（仅在 `vals` 实际落盘后同步，
+    /// 避免 `Poll::Pending` 提前返回后下一轮误判为 `OrderDelta::Unchanged` 导致错位/旧值残留）。
+    committed_keys: Vec<K>,
     /// 与 `order_keys` 对齐的子 Anchor 列表
     order_anchors: Vec<Anchor<V, E>>,
 
@@ -97,6 +100,7 @@ where
             invalid_keys: HashSet::default(),
             cache: HashMap::default(),
             order_keys: Vec::new(),
+            committed_keys: Vec::new(),
             order_anchors: Vec::new(),
             vals: None,
             polls_buf: Vec::new(),
@@ -139,6 +143,7 @@ where
                     ctx.unrequest(&anchor);
                 }
                 self.order_keys.clear();
+                self.committed_keys.clear();
                 self.order_anchors.clear();
 
                 let pool = self.vals_pool.clone();
@@ -219,14 +224,21 @@ where
         }
 
         let order_changed = next_keys != self.order_keys;
-        let mut delta = if !order_changed {
+        if order_changed {
+            self.order_keys = next_keys;
+            self.order_anchors = next_anchors;
+        }
+
+        // 以 `committed_keys`（而非可能已在上一轮 `Poll::Pending` 提前推进过的 `order_keys`）
+        // 为基线判定 `OrderDelta`，确保跨 `Pending` 轮次不会把滑动窗口/重排误判成 `Unchanged`。
+        let mut delta = if self.order_keys == self.committed_keys {
             OrderDelta::Unchanged
         } else {
-            let old_len = self.order_keys.len();
-            let new_len = next_keys.len();
+            let old_len = self.committed_keys.len();
+            let new_len = self.order_keys.len();
             let shared = old_len.min(new_len);
             // 公共前缀比较: K 的 Eq 是轻量值比较,与旧实现的全量 != 同一量级
-            let prefix_same = self.order_keys[..shared] == next_keys[..shared];
+            let prefix_same = self.committed_keys[..shared] == self.order_keys[..shared];
             if prefix_same && new_len > old_len {
                 OrderDelta::TailAppend { start: old_len }
             } else if prefix_same && new_len < old_len {
@@ -235,10 +247,6 @@ where
                 OrderDelta::Restructure
             }
         };
-        if order_changed {
-            self.order_keys = next_keys;
-            self.order_anchors = next_anchors;
-        }
 
         ////////////////////////////////////////////////////////////////////////////////
         // 3) request 子 Anchor 并处理 invalid token
@@ -304,8 +312,10 @@ where
                 vals.push_back(ctx.get(anchor).clone());
             }
             self.vals = Some(vals);
+            self.committed_keys.clone_from(&self.order_keys);
             changed = true;
         } else {
+            let need_commit_keys = !matches!(delta, OrderDelta::Unchanged);
             match delta {
                 OrderDelta::Unchanged => {
                     // 顺序未变: 只更新 Updated 的元素(防御: 长度不一致时全量重建)
@@ -379,6 +389,9 @@ where
                     self.vals = Some(vals);
                     changed = true;
                 }
+            }
+            if need_commit_keys {
+                self.committed_keys.clone_from(&self.order_keys);
             }
         }
 
@@ -551,6 +564,7 @@ mod tests {
             invalid_keys: Default::default(),
             cache: Default::default(),
             order_keys: Vec::new(),
+            committed_keys: Vec::new(),
             order_anchors: Vec::new(),
             vals: None,
             polls_buf: Vec::new(),
@@ -614,6 +628,7 @@ mod tests {
             invalid_keys: Default::default(),
             cache: Default::default(),
             order_keys: Vec::new(),
+            committed_keys: Vec::new(),
             order_anchors: Vec::new(),
             vals: None,
             polls_buf: Vec::new(),
@@ -676,6 +691,7 @@ mod tests {
             invalid_keys: Default::default(),
             cache: Default::default(),
             order_keys: Vec::new(),
+            committed_keys: Vec::new(),
             order_anchors: Vec::new(),
             vals: None,
             polls_buf: Vec::new(),
@@ -740,6 +756,7 @@ mod tests {
             invalid_keys: Default::default(),
             cache: Default::default(),
             order_keys: Vec::new(),
+            committed_keys: Vec::new(),
             order_anchors: Vec::new(),
             vals: None,
             polls_buf: Vec::new(),
@@ -799,6 +816,7 @@ mod tests {
             invalid_keys: Default::default(),
             cache: Default::default(),
             order_keys: Vec::new(),
+            committed_keys: Vec::new(),
             order_anchors: Vec::new(),
             vals: None,
             polls_buf: Vec::new(),
@@ -952,6 +970,108 @@ mod tests {
             ctx.gets.get(),
             4,
             "中间变化(restructure)路径应全量读取所有元素"
+        );
+    }
+
+    #[test]
+    fn sliding_window_with_pending_new_child_commits_exact_order() {
+        let order = order_anchor(DummyToken(1));
+        let mut inner = make_inner(order.clone(), |key| {
+            value_anchor(DummyToken(600 + u64::from(*key)))
+        });
+
+        let mut ctx = DummyCtx::new();
+        ctx.polls.insert(DummyToken(1), Poll::Updated);
+        ctx.vals
+            .insert(DummyToken(1), Box::new(vector![1u32, 2, 3]));
+        ctx.polls.insert(DummyToken(601), Poll::Unchanged);
+        ctx.vals.insert(DummyToken(601), Box::new(10u32));
+        ctx.polls.insert(DummyToken(602), Poll::Unchanged);
+        ctx.vals.insert(DummyToken(602), Box::new(20u32));
+        ctx.polls.insert(DummyToken(603), Poll::Unchanged);
+        ctx.vals.insert(DummyToken(603), Box::new(30u32));
+
+        assert_eq!(
+            AnchorInner::poll_updated(&mut inner, &mut ctx),
+            Poll::Updated
+        );
+        assert_eq!(inner.vals.clone().unwrap(), vector![10u32, 20, 30]);
+
+        // 滑动窗口 [1,2,3] -> [2,3,4]，其中新节点 4 首轮返回 Poll::Pending
+        ctx.polls.insert(DummyToken(1), Poll::Updated);
+        ctx.vals
+            .insert(DummyToken(1), Box::new(vector![2u32, 3, 4]));
+        ctx.polls.insert(DummyToken(602), Poll::Unchanged);
+        ctx.polls.insert(DummyToken(603), Poll::Unchanged);
+        ctx.polls.insert(DummyToken(604), Poll::Pending);
+        inner.dirty = true;
+
+        assert_eq!(
+            AnchorInner::poll_updated(&mut inner, &mut ctx),
+            Poll::Pending
+        );
+
+        // 第二轮：4 收敛为 Updated，order 本轮为 Unchanged；输出必须严格变为 [20, 30, 40]，
+        // 不得把旧首元素 10 滞留在下标 0 并覆盖 30。
+        ctx.polls.insert(DummyToken(1), Poll::Unchanged);
+        ctx.polls.insert(DummyToken(604), Poll::Updated);
+        ctx.vals.insert(DummyToken(604), Box::new(40u32));
+
+        assert_eq!(
+            AnchorInner::poll_updated(&mut inner, &mut ctx),
+            Poll::Updated
+        );
+        assert_eq!(
+            inner.vals.clone().unwrap(),
+            vector![20u32, 30, 40],
+            "跨 Poll::Pending 的滑动窗口收敛后必须严格对齐新顺序"
+        );
+    }
+
+    #[test]
+    fn tail_append_with_pending_new_child_preserves_incremental_path() {
+        let order = order_anchor(DummyToken(1));
+        let mut inner = make_inner(order.clone(), |key| {
+            value_anchor(DummyToken(700 + u64::from(*key)))
+        });
+
+        let mut ctx = DummyCtx::new();
+        ctx.polls.insert(DummyToken(1), Poll::Updated);
+        ctx.vals.insert(DummyToken(1), Box::new(vector![1u32, 2]));
+        ctx.polls.insert(DummyToken(701), Poll::Unchanged);
+        ctx.vals.insert(DummyToken(701), Box::new(10u32));
+        ctx.polls.insert(DummyToken(702), Poll::Unchanged);
+        ctx.vals.insert(DummyToken(702), Box::new(20u32));
+        assert_eq!(
+            AnchorInner::poll_updated(&mut inner, &mut ctx),
+            Poll::Updated
+        );
+
+        // tail append [1,2] -> [1,2,3]，新节点 3 首轮 Pending
+        ctx.polls.insert(DummyToken(1), Poll::Updated);
+        ctx.vals
+            .insert(DummyToken(1), Box::new(vector![1u32, 2, 3]));
+        ctx.polls.insert(DummyToken(703), Poll::Pending);
+        inner.dirty = true;
+        assert_eq!(
+            AnchorInner::poll_updated(&mut inner, &mut ctx),
+            Poll::Pending
+        );
+
+        // 第二轮收敛：走 TailAppend 增量路径，仅 get order + 新元素 3
+        ctx.gets.set(0);
+        ctx.polls.insert(DummyToken(1), Poll::Unchanged);
+        ctx.polls.insert(DummyToken(703), Poll::Updated);
+        ctx.vals.insert(DummyToken(703), Box::new(30u32));
+        assert_eq!(
+            AnchorInner::poll_updated(&mut inner, &mut ctx),
+            Poll::Updated
+        );
+        assert_eq!(inner.vals.clone().unwrap(), vector![10u32, 20, 30]);
+        assert_eq!(
+            ctx.gets.get(),
+            2,
+            "跨 Pending 的 tail append 收敛后仍应保持 O(k) 增量读取"
         );
     }
 }
