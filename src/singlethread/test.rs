@@ -421,6 +421,29 @@ fn test_observed_marking() {
 }
 
 #[test]
+fn test_mark_unobserved_then_mutate_recomputes_on_reobserve_and_get() {
+    use crate::singlethread::{Engine, Var};
+    let mut engine = Engine::new();
+    let setter = Var::new(1_i32);
+    let a = setter.watch().map(|x| *x + 1);
+    let b = a.map(|x| *x * 10);
+
+    engine.mark_observed(&b);
+    assert_eq!(engine.get(&b), 20);
+
+    // Unobserve severs child->parent clean_parents links; node must still mark itself
+    // dirty/Needed so mutations while unobserved take effect on re-observe or pull get.
+    engine.mark_unobserved(&b);
+    setter.set(5);
+    engine.mark_observed(&b);
+    assert_eq!(engine.get(&b), 60);
+
+    engine.mark_unobserved(&b);
+    setter.set(9);
+    assert_eq!(engine.get(&b), 100);
+}
+
+#[test]
 fn test_garbage_collection_wont_panic() {
     let mut engine = Engine::new();
     let (v1, _v1_setter) = {

@@ -417,7 +417,23 @@ impl Engine {
             // we have another parent still observed, so skip this
             return;
         }
-        for child in node.drain_necessary_children() {
+        let drained = node.drain_necessary_children();
+        if !drained.is_empty() {
+            // drain_necessary_children 解绑了 child -> parent 的 clean_parents，
+            // 节点失去后续变更通知，不能再保持 Ready；必须标 Needed 并通知内部 dirty，
+            // 以便下次 get 或 mark_observed 时重拉最新依赖并重建边。
+            graph2::needs_recalc(node);
+            for child in &drained {
+                let child_key = child.key();
+                if node.anchor_locked.get() {
+                    push_pending_dirty(node, child_key);
+                    node.pending_recalc.set(true);
+                } else if let Some(mut anchor_ptr) = unsafe { *node.anchor.get() } {
+                    unsafe { anchor_ptr.as_mut().dirty(&child_key) };
+                }
+            }
+        }
+        for child in drained {
             // TODO remove from calculation queue if necessary?
             Self::update_necessary_children(child);
         }
@@ -1167,7 +1183,9 @@ impl Engine {
             }
             Poll::Pending => handle_waiting(Poll::Pending),
             Poll::Updated => {
-                WAITING_STATS.poll_updated_n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                WAITING_STATS
+                    .poll_updated_n
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if emg_debug_env::bool_lenient("ANCHORS_DEBUG_PARENTS") {
                     let parents = node.clean_parents();
                     println!(
@@ -1183,7 +1201,9 @@ impl Engine {
                 true
             }
             Poll::Updated => {
-                WAITING_STATS.poll_updated_n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                WAITING_STATS
+                    .poll_updated_n
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if emg_debug_env::bool_lenient("ANCHORS_DEBUG_PARENTS") {
                     let parents = node.clean_parents();
                     println!(
@@ -1199,7 +1219,9 @@ impl Engine {
                 true
             }
             Poll::Unchanged => {
-                WAITING_STATS.poll_unchanged_n.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                WAITING_STATS
+                    .poll_unchanged_n
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 // 方案 A M2b: 值未变也必须放行挂起在本节点上的 Waiting 依赖者
                 // (它们等的是"完成"而非"值变"; 不发 dirty, 依赖者 re-poll 时用
                 // read_gen 判定自然得出 Unchanged)。
@@ -1620,10 +1642,10 @@ struct WaitingStats {
     recalc_pops: std::sync::atomic::AtomicU64,
     stabilize_rounds: [std::sync::atomic::AtomicU64; 9],
     // S2 调查(2026-09-12)沉淀: poll 结果与 request 判定分布。
-// - poll_updated_n/poll_unchanged_n: 区分"真产出"与"必要值计算后未变"(SAC 本质成本);
-// - req_*: request_node 判定分布(not_ready 高 = park 往返活动面)。
-// 用途: 调度侧任何改动的行为面观测(n400 参考值见 docs/perf 与
-// .scratch/engine-optimization/research/s209-s2-evaluation-set-investigation.md)。
+    // - poll_updated_n/poll_unchanged_n: 区分"真产出"与"必要值计算后未变"(SAC 本质成本);
+    // - req_*: request_node 判定分布(not_ready 高 = park 往返活动面)。
+    // 用途: 调度侧任何改动的行为面观测(n400 参考值见 docs/perf 与
+    // .scratch/engine-optimization/research/s209-s2-evaluation-set-investigation.md)。
     poll_updated_n: std::sync::atomic::AtomicU64,
     poll_unchanged_n: std::sync::atomic::AtomicU64,
     req_updated: std::sync::atomic::AtomicU64,
@@ -2111,7 +2133,9 @@ impl<'eng, 'gg> EngineContextMut<'eng, 'gg> {
         let self_is_necessary = Engine::check_observed_raw(self.node) != ObservedState::Unnecessary;
 
         if graph2::recalc_state(child) != RecalcState::Ready {
-            WAITING_STATS.req_not_ready.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            WAITING_STATS
+                .req_not_ready
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             child.add_clean_parent(self.node);
             self.pending_on_anchor_get = true;
             self.graph.queue_recalc(child);
@@ -2147,7 +2171,9 @@ impl<'eng, 'gg> EngineContextMut<'eng, 'gg> {
             match (child.last_update.get(), read_gen) {
                 (Some(a), Some(v)) if a > v => {
                     // 消费了新版本: 写回边级记忆, 下次同值比较可判 Unchanged。
-                    WAITING_STATS.req_updated.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    WAITING_STATS
+                        .req_updated
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     child.set_parent_link_read_gen(self.node.idx(), Some(a));
                     Poll::Updated
                 }
@@ -2155,7 +2181,9 @@ impl<'eng, 'gg> EngineContextMut<'eng, 'gg> {
                 // (C 在本轮 stabilize 内刚 Updated, poll 应看到新值)。
                 (Some(a), Some(v)) if a == v && v == self.engine.generation => Poll::Updated,
                 (Some(_), Some(_)) => {
-                    WAITING_STATS.req_unchanged.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    WAITING_STATS
+                        .req_unchanged
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     Poll::Unchanged
                 }
                 // 边无版本记忆(P 从未完成过, read_gen=None)且 C 已有时间戳: 首读,
