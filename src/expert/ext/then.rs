@@ -2,6 +2,13 @@ use crate::expert::{
     Anchor, AnchorHandle, AnchorInner, Engine, OutputContext, Poll, UpdateContext,
 };
 use std::panic::Location;
+use std::sync::OnceLock;
+
+#[inline]
+fn debug_then_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| emg_debug_env::bool_lenient("ANCHORS_DEBUG_THEN"))
+}
 
 pub struct Then<A, Out, F, E: Engine> {
     pub(super) f: F,
@@ -62,7 +69,7 @@ macro_rules! impl_tuple_then {
             ) -> Poll {
                 let mut switched_output_anchor = false;
                 if self.f_anchor.is_none() || self.output_stale {
-                    if emg_debug_env::bool_lenient("ANCHORS_DEBUG_THEN") {
+                    if debug_then_enabled() {
                         println!(
                             "THEN poll: output_stale={} f_anchor_present={} loc={:?}",
                             self.output_stale,
@@ -105,7 +112,7 @@ macro_rules! impl_tuple_then {
                     if found_pending {
                         #[cfg(debug_assertions)]
                         {
-                            if emg_debug_env::bool_lenient("ANCHORS_DEBUG_THEN") {
+                            if debug_then_enabled() {
                                 tracing::warn!(
                                     target: "anchors",
                                     "then pending: loc={:?} anchors={}",
@@ -122,7 +129,7 @@ macro_rules! impl_tuple_then {
                     match self.f_anchor.as_ref() {
                         Some(outdated_anchor) if outdated_anchor != &new_anchor => {
                             #[cfg(debug_assertions)]
-                            if emg_debug_env::bool_lenient("ANCHORS_DEBUG_THEN") {
+                            if debug_then_enabled() {
                                 tracing::warn!(
                                     target: "anchors",
                                     "then switching output anchor old={:?} new={:?} loc={:?}",
@@ -131,7 +138,7 @@ macro_rules! impl_tuple_then {
                                     self.location
                                 );
                             }
-                            if emg_debug_env::bool_lenient("ANCHORS_DEBUG_THEN") {
+                            if debug_then_enabled() {
                                 println!(
                                     "THEN 切换输出 Anchor old={:?} new={:?} loc={:?}",
                                     outdated_anchor.token(),
@@ -206,8 +213,8 @@ where
     type Output = Out;
 
     fn dirty(&mut self, edge: &<E::AnchorHandle as AnchorHandle>::Token) {
-        let debug_then = emg_debug_env::bool_lenient("ANCHORS_DEBUG_THEN")
-            && self.location.file().ends_with("node_item_rc_sv.rs");
+        let debug_then =
+            debug_then_enabled() && self.location.file().ends_with("node_item_rc_sv.rs");
         if edge == &self.anchor.data.token() {
             self.degraded_on_invalid = false;
             self.output_stale = true;
@@ -246,8 +253,8 @@ where
     }
 
     fn poll_updated<G: UpdateContext<Engine = E>>(&mut self, ctx: &mut G) -> Poll {
-        let debug_then = emg_debug_env::bool_lenient("ANCHORS_DEBUG_THEN")
-            && self.location.file().ends_with("node_item_rc_sv.rs");
+        let debug_then =
+            debug_then_enabled() && self.location.file().ends_with("node_item_rc_sv.rs");
         if debug_then {
             let input_token = self.anchor.token();
             let output_token = self.f_anchor.as_ref().map(|anchor| anchor.token());

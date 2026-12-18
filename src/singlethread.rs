@@ -1107,7 +1107,7 @@ impl Engine {
         let pending_on_anchor_get = ecx.pending_on_anchor_get;
         let invalid_token_requested = ecx.invalid_token_requested;
         let handle_waiting = |poll_debug: Poll| {
-            if emg_debug_env::bool_lenient("ANCHORS_DEBUG_PENDING") {
+            if debug_pending_enabled() {
                 println!(
                     "PENDING node={:?} pending_on_anchor_get={}",
                     node.debug_info_text(),
@@ -1186,7 +1186,7 @@ impl Engine {
                 WAITING_STATS
                     .poll_updated_n
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if emg_debug_env::bool_lenient("ANCHORS_DEBUG_PARENTS") {
+                if debug_parents_enabled() {
                     let parents = node.clean_parents();
                     println!(
                         "UPDATED {:?} parents={}",
@@ -1204,7 +1204,7 @@ impl Engine {
                 WAITING_STATS
                     .poll_updated_n
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if emg_debug_env::bool_lenient("ANCHORS_DEBUG_PARENTS") {
+                if debug_parents_enabled() {
                     let parents = node.clean_parents();
                     println!(
                         "UPDATED {:?} parents={}",
@@ -1574,6 +1574,18 @@ fn recalc_trace_enabled() -> bool {
 fn lock_trace_enabled() -> bool {
     static TRACE: OnceLock<bool> = OnceLock::new();
     *TRACE.get_or_init(|| emg_debug_env::bool_lenient("ANCHORS_LOCK_TRACE"))
+}
+
+#[inline]
+fn debug_pending_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| emg_debug_env::bool_lenient("ANCHORS_DEBUG_PENDING"))
+}
+
+#[inline]
+fn debug_parents_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| emg_debug_env::bool_lenient("ANCHORS_DEBUG_PARENTS"))
 }
 
 /// ══════════════════════════════════════════════════════════════════════
