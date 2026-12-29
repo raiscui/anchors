@@ -38,6 +38,7 @@ struct ToggleChildAnchor {
     child: Anchor<usize>,
     output: Option<usize>,
     output_stale: bool,
+    frozen: bool,
 }
 
 impl ToggleChildAnchor {
@@ -47,13 +48,23 @@ impl ToggleChildAnchor {
             child,
             output: None,
             output_stale: true,
+            frozen: false,
         }
     }
 
     fn mark_stale(&mut self, token: &AnchorToken) {
-        if token == &self.enable.token() || token == &self.child.token() {
+        if !self.frozen && (token == &self.enable.token() || token == &self.child.token()) {
             self.output_stale = true;
         }
+    }
+
+    fn invalid_dependency(&mut self) -> Poll {
+        if self.output.is_none() {
+            return Poll::PendingInvalidToken;
+        }
+        self.frozen = true;
+        self.output_stale = false;
+        Poll::Unchanged
     }
 }
 
@@ -75,7 +86,7 @@ impl AnchorInner<Engine> for ToggleChildAnchor {
             Poll::Pending => return Poll::Pending,
             #[cfg(feature = "anchors_pending_queue")]
             Poll::PendingDefer => return Poll::Pending,
-            Poll::PendingInvalidToken => return Poll::Pending,
+            Poll::PendingInvalidToken => return self.invalid_dependency(),
         }
 
         let enabled = *ctx.get(&self.enable);
@@ -96,7 +107,7 @@ impl AnchorInner<Engine> for ToggleChildAnchor {
             Poll::Pending => return Poll::Pending,
             #[cfg(feature = "anchors_pending_queue")]
             Poll::PendingDefer => return Poll::Pending,
-            Poll::PendingInvalidToken => return Poll::Pending,
+            Poll::PendingInvalidToken => return self.invalid_dependency(),
         }
 
         let next_val = *ctx.get(&self.child) + 1;

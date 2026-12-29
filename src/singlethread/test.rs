@@ -603,8 +603,7 @@ fn s2_either_churn_repro() {
         .collect();
 
     // —— churn: 交替切换 + 全输入变化 + 读取(推 stabilize)——
-    let rounds = std::env::var("S2_ROUNDS")
-        .ok()
+    let rounds = emg_debug_env::raw("S2_ROUNDS")
         .and_then(|v| v.parse::<u32>().ok())
         .unwrap_or(600);
     let mut last_painter = 0u64;
