@@ -658,3 +658,475 @@ fn deep_anchor_chain_drop_should_not_recurse_overflow() {
     // 旧实现在此处(或 drop 完成的级联中)栈溢出; 新实现必须正常返回。
     drop(cur);
 }
+
+#[test]
+fn b1_mark_dirty0_diamond_dag_linear_visits_and_notifies_all_edges() {
+    use crate::expert::{AnchorHandle, AnchorInner, OutputContext, Poll, UpdateContext};
+    use std::cell::Cell;
+    use std::collections::HashMap;
+    use std::rc::Rc;
+
+    struct DiamondJoin {
+        left: Anchor<u64>,
+        right: Anchor<u64>,
+        val: u64,
+        stale: bool,
+        dirty_calls: Rc<Cell<usize>>,
+        dirty_edges: Rc<RefCell<HashMap<crate::singlethread::AnchorToken, usize>>>,
+    }
+
+    impl AnchorInner<Engine> for DiamondJoin {
+        type Output = u64;
+
+        fn dirty(&mut self, edge: &<crate::singlethread::AnchorHandle as AnchorHandle>::Token) {
+            self.dirty_calls.set(self.dirty_calls.get() + 1);
+            *self.dirty_edges.borrow_mut().entry(*edge).or_insert(0) += 1;
+            self.stale = true;
+        }
+
+        fn poll_updated<G: UpdateContext<Engine = Engine>>(&mut self, ctx: &mut G) -> Poll {
+            if !self.stale {
+                return Poll::Unchanged;
+            }
+            let pl = ctx.request(&self.left, true);
+            let pr = ctx.request(&self.right, true);
+            if pl.is_waiting() || pr.is_waiting() {
+                return Poll::Pending;
+            }
+            self.stale = false;
+            let next = ctx.get(&self.left).wrapping_add(*ctx.get(&self.right));
+            if next != self.val {
+                self.val = next;
+                Poll::Updated
+            } else {
+                Poll::Unchanged
+            }
+        }
+
+        fn output<'slf, 'out, G: OutputContext<'out, Engine = Engine>>(
+            &'slf self,
+            _ctx: &mut G,
+        ) -> &'out Self::Output
+        where
+            'slf: 'out,
+        {
+            &self.val
+        }
+    }
+
+    const LAYERS: usize = 20; // 2^20 = 1,048,576 条路径，但只有 61 个节点、80 条边
+    for observed in [true, false] {
+        let mut engine = Engine::new();
+        let root = Var::new(1u64);
+        let mut cur = root.watch();
+        let dirty_calls = Rc::new(Cell::new(0));
+        let dirty_edges = Rc::new(RefCell::new(HashMap::new()));
+        let mut expected_edges = Vec::new();
+
+        for _ in 0..LAYERS {
+            let left = cur.map(|x| x.wrapping_add(1));
+            let right = cur.map(|x| x.wrapping_add(2));
+            expected_edges.push(left.token());
+            expected_edges.push(right.token());
+            cur = <Engine as crate::expert::Engine>::mount(DiamondJoin {
+                left,
+                right,
+                val: 0,
+                stale: true,
+                dirty_calls: dirty_calls.clone(),
+                dirty_edges: dirty_edges.clone(),
+            });
+        }
+
+        if observed {
+            engine.mark_observed(&cur);
+        }
+        let v1 = engine.get(&cur);
+        assert!(v1 > 0);
+
+        dirty_calls.set(0);
+        dirty_edges.borrow_mut().clear();
+
+        // 触发一次 root 变更：
+        // - 若 B1 未修复（Observed 下反复递归已 Pending 父节点），这里将走 2^20 次以上遍历/爆栈；
+        // - 修复后：
+        //   - Observed 下在 `update_dirty_marks()` 阶段即完成全图 O(V+E) 传播，40 条入边各收到 1 次 dirty；
+        //   - Unnecessary 下 `update_dirty_marks()` 将直接父边入队（不向上递归），随后 `get(&cur)` 收敛后
+        //     40 条入边同样各收到恰好 1 次 dirty。
+        root.set(2);
+        engine.update_dirty_marks();
+
+        if observed {
+            assert_eq!(
+                dirty_calls.get(),
+                LAYERS * 2,
+                "observed={observed}: 菱形 DAG 下每条入边应恰好收到 1 次 dirty"
+            );
+            let edges_map = dirty_edges.borrow();
+            for tok in &expected_edges {
+                assert_eq!(
+                    edges_map.get(tok).copied(),
+                    Some(1),
+                    "observed={observed}: 入边 {tok:?} 必须收到恰好 1 次 dirty"
+                );
+            }
+        }
+
+        let v2 = engine.get(&cur);
+        assert_ne!(v2, v1);
+
+        if !observed {
+            assert_eq!(
+                dirty_calls.get(),
+                LAYERS * 2,
+                "observed={observed}: 菱形 DAG 收敛后每条入边应恰好收到 1 次 dirty"
+            );
+            let edges_map = dirty_edges.borrow();
+            for tok in &expected_edges {
+                assert_eq!(
+                    edges_map.get(tok).copied(),
+                    Some(1),
+                    "observed={observed}: 入边 {tok:?} 必须收到恰好 1 次 dirty"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn b1_unnecessary_parent_edge_queues_immediate_parent_without_recursing_above() {
+    let mut engine = Engine::new();
+    let root = Var::new(1u64);
+    let mid = root.watch().map(|v| *v + 10);
+    let top = mid.map(|v| *v * 2);
+
+    assert_eq!(engine.get(&top), 22);
+
+    root.set(2);
+    engine.update_dirty_marks();
+
+    // skip_self=false 从 root 触发：root(Unnecessary, Ready) 标 Needed 并向直接父边 mid 传播；
+    // mid(Unnecessary) 经 parent edge 到达，应直接入队 Pending（不再向上把 top 标 Needed）。
+    engine.graph.with(|g| {
+        let root_node = g.get(root.watch().token()).unwrap();
+        let mid_node = g.get(mid.token()).unwrap();
+        let top_node = g.get(top.token()).unwrap();
+        assert_eq!(crate::singlethread::graph2::recalc_state(root_node), crate::singlethread::graph2::RecalcState::Pending);
+        assert_eq!(crate::singlethread::graph2::recalc_state(mid_node), crate::singlethread::graph2::RecalcState::Pending);
+        assert_eq!(crate::singlethread::graph2::recalc_state(top_node), crate::singlethread::graph2::RecalcState::Ready);
+    });
+
+    assert_eq!(engine.get(&top), 24);
+}
+
+#[test]
+fn b5_pending_free_does_not_force_stabilize_convergence_spin() {
+    let mut engine = Engine::new();
+    let ready_var = Var::new(42u32);
+    let ready = ready_var.watch();
+    assert_eq!(engine.get(&ready), 42);
+
+    // 构造一个被标记为 recalcing=true 的节点并 drop，使其留在 pending_free 队列中。
+    let pinned_var = Var::new(99u32);
+    let pinned_watch = pinned_var.watch();
+    let pinned_token = pinned_watch.token();
+    engine.graph.with(|g| {
+        let n = g.get(pinned_token).unwrap();
+        n.recalcing.set(true);
+    });
+    drop(pinned_watch);
+    drop(pinned_var);
+
+    // B5: pending_free 非空时不应阻塞 fast_path_ready_value / has_pending_work。
+    assert!(!engine.has_pending_work());
+    assert_eq!(engine.fast_path_ready_value(&ready), Some(42));
+
+    let before = crate::singlethread::waiting_stats_snapshot();
+    assert_eq!(engine.get(&ready), 42);
+    engine.stabilize();
+    let after = crate::singlethread::waiting_stats_snapshot();
+
+    // stabilize 只应执行 1 轮（index 0 +1），不应跑满 8 轮（index 7/8 不应增加）。
+    assert_eq!(
+        after.stabilize_rounds[0] - before.stabilize_rounds[0],
+        1,
+        "pending_free 非空时 stabilize 应在 1 轮内收敛"
+    );
+    assert_eq!(after.stabilize_rounds[7], before.stabilize_rounds[7]);
+    assert_eq!(after.stabilize_rounds[8], before.stabilize_rounds[8]);
+
+    // 清理 pinned 节点的 recalcing 标记以便正常回收。
+    unsafe { pinned_token.ptr.lookup_unchecked() }
+        .recalcing
+        .set(false);
+    engine.stabilize();
+    assert_eq!(engine.slotmap_gc_stats().pending_free, 0);
+}
+
+#[test]
+fn b1_unnecessary_chain_mid_stabilize_observe_unobserve_and_necessary_false() {
+    use crate::expert::{AnchorHandle, AnchorInner, Engine as EngineTrait, OutputContext, Poll, UpdateContext};
+
+    // 1) Var -> Unnecessary_A -> Unnecessary_B -> Necessary_C (via Then switching mid-stabilize + engine.get(&B))
+    let mut engine = Engine::new();
+    let v = Var::new(1u64);
+    let a = v.watch().map(|x| *x + 1);
+    let b = a.map(|x| *x * 10);
+    let alt = Anchor::constant(999u64);
+    let sel = Var::new(false);
+
+    let c = sel.watch().then({
+        let b = b.clone();
+        let alt = alt.clone();
+        move |s| if *s { b.clone() } else { alt.clone() }
+    });
+    engine.mark_observed(&c);
+
+    assert_eq!(engine.get(&b), 20);
+    assert_eq!(engine.get(&c), 999);
+
+    v.set(2);
+    sel.set(true);
+    assert_eq!(engine.get(&c), 30, "v then sel: B observed mid-stabilize");
+
+    v.set(3);
+    sel.set(false);
+    assert_eq!(engine.get(&c), 999, "sel unobserved mid-stabilize");
+    assert_eq!(engine.get(&b), 40, "pulling B directly via engine.get after unobserve");
+
+    sel.set(true);
+    v.set(4);
+    assert_eq!(engine.get(&c), 50, "sel then v: B observed mid-stabilize");
+
+    // 2) Var -> Unnecessary_A -> Unnecessary_B -> Observed_C (necessary = false)
+    struct WeakParent {
+        child: Anchor<u64>,
+        val: u64,
+        stale: bool,
+    }
+    impl AnchorInner<Engine> for WeakParent {
+        type Output = u64;
+        fn dirty(&mut self, _edge: &<crate::singlethread::AnchorHandle as AnchorHandle>::Token) {
+            self.stale = true;
+        }
+        fn poll_updated<G: UpdateContext<Engine = Engine>>(&mut self, ctx: &mut G) -> Poll {
+            if !self.stale {
+                return Poll::Unchanged;
+            }
+            let p = ctx.request(&self.child, false);
+            if p.is_waiting() {
+                return Poll::Pending;
+            }
+            self.stale = false;
+            let next = *ctx.get(&self.child) + 5;
+            if next != self.val {
+                self.val = next;
+                Poll::Updated
+            } else {
+                Poll::Unchanged
+            }
+        }
+        fn output<'slf, 'out, G: OutputContext<'out, Engine = Engine>>(
+            &'slf self,
+            _ctx: &mut G,
+        ) -> &'out Self::Output
+        where
+            'slf: 'out,
+        {
+            &self.val
+        }
+    }
+
+    let mut engine2 = Engine::new();
+    let v2 = Var::new(1u64);
+    let a2 = v2.watch().map(|x| *x + 1);
+    let b2 = a2.map(|x| *x * 10);
+    let c2 = <Engine as EngineTrait>::mount(WeakParent {
+        child: b2,
+        val: 0,
+        stale: true,
+    });
+    engine2.mark_observed(&c2);
+    assert_eq!(engine2.get(&c2), 25);
+
+    v2.set(2);
+    assert_eq!(engine2.get(&c2), 35);
+
+    v2.set(3);
+    assert_eq!(engine2.get(&c2), 45);
+}
+
+#[test]
+fn b2_cascading_drop_inside_retry_pending_free_and_flush_retired() {
+    use crate::expert::{AnchorHandle, AnchorInner, Engine as EngineTrait, OutputContext, Poll, UpdateContext};
+    use std::rc::Rc;
+
+    struct HolderAnchor {
+        _held: Option<Anchor<u64>>,
+        val: u64,
+        on_drop: Option<Box<dyn FnMut()>>,
+    }
+    impl Drop for HolderAnchor {
+        fn drop(&mut self) {
+            if let Some(mut f) = self.on_drop.take() {
+                f();
+            }
+        }
+    }
+    impl AnchorInner<Engine> for HolderAnchor {
+        type Output = u64;
+        fn dirty(&mut self, _edge: &<crate::singlethread::AnchorHandle as AnchorHandle>::Token) {}
+        fn poll_updated<G: UpdateContext<Engine = Engine>>(&mut self, _ctx: &mut G) -> Poll {
+            Poll::Updated
+        }
+        fn output<'slf, 'out, G: OutputContext<'out, Engine = Engine>>(
+            &'slf self,
+            _ctx: &mut G,
+        ) -> &'out Self::Output
+        where
+            'slf: 'out,
+        {
+            &self.val
+        }
+    }
+
+    // Subcase A: P starts in pending_free (recalcing=true -> gc_skipped), unblocks,
+    // retry_pending_free frees P, which drops child C (recalcing=true -> enqueue_free_retry).
+    let mut engine = Engine::new();
+    let c_var = Var::new(7u64);
+    let c_watch = c_var.watch();
+    let c_token = c_watch.token();
+    drop(c_var);
+
+    let p = <Engine as EngineTrait>::mount(HolderAnchor {
+        _held: Some(c_watch),
+        val: 1,
+        on_drop: None,
+    });
+    let p_token = p.token();
+
+    unsafe { p_token.ptr.lookup_unchecked() }.recalcing.set(true);
+    unsafe { c_token.ptr.lookup_unchecked() }.recalcing.set(true);
+    drop(p);
+    assert_eq!(engine.slotmap_gc_stats().pending_free, 1);
+    assert_eq!(engine.slotmap_gc_stats().gc_skipped, 1);
+
+    unsafe { p_token.ptr.lookup_unchecked() }.recalcing.set(false);
+    engine.stabilize();
+    let gc1 = engine.slotmap_gc_stats();
+    assert_eq!(gc1.pending_free, 1, "级联 drop 的子锚 C 应进入 pending_free");
+    assert_eq!(engine.metrics_snapshot().active_nodes, 1);
+
+    unsafe { c_token.ptr.lookup_unchecked() }.recalcing.set(false);
+    engine.stabilize();
+    let gc2 = engine.slotmap_gc_stats();
+    assert_eq!(gc2.pending_free, 0);
+    assert_eq!(engine.metrics_snapshot().active_nodes, 0);
+
+    // Subcase B: flush_retired frees P2, whose Drop enters nested epoch & drops D (retire_free -> flush_retired),
+    // and drops C2 (recalcing=true -> enqueue_free_retry).
+    let c2_var = Var::new(11u64);
+    let c2_watch = c2_var.watch();
+    let c2_token = c2_watch.token();
+    drop(c2_var);
+
+    let d_var = Var::new(22u64);
+    let d_watch = d_var.watch();
+    drop(d_var);
+
+    let engine_rc = Rc::new(RefCell::new(engine));
+    let d_slot = Rc::new(RefCell::new(Some(d_watch)));
+    let engine_for_drop = engine_rc.clone();
+    let d_for_drop = d_slot.clone();
+
+    let p2 = <Engine as EngineTrait>::mount(HolderAnchor {
+        _held: Some(c2_watch),
+        val: 2,
+        on_drop: Some(Box::new(move || {
+            let epoch_inner = engine_for_drop.borrow().enter_epoch();
+            drop(d_for_drop.borrow_mut().take());
+            drop(epoch_inner);
+        })),
+    });
+
+    unsafe { c2_token.ptr.lookup_unchecked() }.recalcing.set(true);
+    let epoch_outer = engine_rc.borrow().enter_epoch();
+    drop(p2);
+    assert_eq!(engine_rc.borrow().slotmap_gc_stats().retired_free, 1);
+    drop(epoch_outer);
+
+    let gc3 = engine_rc.borrow().slotmap_gc_stats();
+    assert_eq!(gc3.retired_free, 0);
+    assert_eq!(gc3.pending_free, 1);
+    assert_eq!(engine_rc.borrow().metrics_snapshot().active_nodes, 1);
+
+    unsafe { c2_token.ptr.lookup_unchecked() }.recalcing.set(false);
+    engine_rc.borrow_mut().stabilize();
+    assert_eq!(engine_rc.borrow().slotmap_gc_stats().pending_free, 0);
+    assert_eq!(engine_rc.borrow().metrics_snapshot().active_nodes, 0);
+}
+
+#[test]
+fn e_self_drop_during_poll_updated_increments_gc_skipped_and_reclaims() {
+    use crate::expert::{AnchorHandle, AnchorInner, Engine as EngineTrait, OutputContext, Poll, UpdateContext};
+    use std::rc::Rc;
+
+    struct SelfDroppingAnchor {
+        self_slot: Rc<RefCell<Option<Anchor<u64>>>>,
+        val: u64,
+        stale: bool,
+        emit_updated: bool,
+    }
+    impl AnchorInner<Engine> for SelfDroppingAnchor {
+        type Output = u64;
+        fn dirty(&mut self, _edge: &<crate::singlethread::AnchorHandle as AnchorHandle>::Token) {
+            self.stale = true;
+        }
+        fn poll_updated<G: UpdateContext<Engine = Engine>>(&mut self, _ctx: &mut G) -> Poll {
+            if !self.stale {
+                return Poll::Unchanged;
+            }
+            self.stale = false;
+            let dropped = self.self_slot.borrow_mut().take();
+            drop(dropped);
+            self.val += 1;
+            if self.emit_updated {
+                Poll::Updated
+            } else {
+                Poll::Unchanged
+            }
+        }
+        fn output<'slf, 'out, G: OutputContext<'out, Engine = Engine>>(
+            &'slf self,
+            _ctx: &mut G,
+        ) -> &'out Self::Output
+        where
+            'slf: 'out,
+        {
+            &self.val
+        }
+    }
+
+    for emit_updated in [true, false] {
+        let mut engine = Engine::new();
+        let slot: Rc<RefCell<Option<Anchor<u64>>>> = Rc::new(RefCell::new(None));
+        let a = <Engine as EngineTrait>::mount(SelfDroppingAnchor {
+            self_slot: slot.clone(),
+            val: 10,
+            stale: true,
+            emit_updated,
+        });
+        engine.mark_observed(&a);
+        *slot.borrow_mut() = Some(a);
+
+        let gc_before = engine.slotmap_gc_stats();
+        engine.stabilize();
+        let gc_after = engine.slotmap_gc_stats();
+        assert!(
+            gc_after.gc_skipped > gc_before.gc_skipped,
+            "emit_updated={emit_updated}: poll_updated 内自释放应递增 gc_skipped"
+        );
+        assert_eq!(gc_after.pending_free, 0);
+        assert_eq!(engine.metrics_snapshot().active_nodes, 0);
+    }
+}

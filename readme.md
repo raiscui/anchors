@@ -197,7 +197,6 @@ Maybe twice as fast?
 - `anchors_pending_queue` (default off): enable the pending request queue (`PendingDefer` + drain via `process_pending_requests`).
   - Useful for tests/debugging of deferred dependency requests.
   - Enable with `--features anchors_pending_queue`.
-- `lock_strict` (default): enable strict lock checks in `singlethread`.
 
 ## See Also
 

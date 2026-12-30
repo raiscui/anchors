@@ -2,6 +2,13 @@ use crate::expert::{
     Anchor, AnchorHandle, AnchorInner, Engine, OutputContext, Poll, UpdateContext,
 };
 use std::panic::Location;
+use std::sync::OnceLock;
+
+#[inline]
+fn debug_update_observer_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| emg_debug_env::bool_lenient("ANCHORS_DEBUG_UPDATE_OBSERVER"))
+}
 
 /// UpdateObserverAnchor
 ///
@@ -72,7 +79,7 @@ macro_rules! impl_tuple_update_observer {
                     return Poll::Unchanged;
                 }
 
-                if emg_debug_env::bool_lenient("ANCHORS_DEBUG_UPDATE_OBSERVER") {
+                if debug_update_observer_enabled() {
                     println!(
                         "UPDATE_OBSERVER poll stale={} ver={} loc={:?}",
                         self.output_stale,

@@ -117,3 +117,37 @@ fn epoch_retired_nodes_are_not_reused_by_insert() {
 
     drop(epoch);
 }
+
+/// B2 回归：单 epoch 内批量 drop 50,000 个锚并 flush，应在线性时间内完成且全部回收。
+#[test]
+fn epoch_retire_and_flush_50k_anchors_linear() {
+    const COUNT: usize = 50_000;
+    let mut engine = new_slotmap_engine();
+
+    let mut handles = Vec::with_capacity(COUNT);
+    for i in 0..COUNT {
+        let v = Var::new(i as u64);
+        let w = v.watch();
+        handles.push((v, w));
+    }
+    assert_eq!(engine.metrics_snapshot().active_nodes, COUNT);
+
+    let epoch = engine.enter_epoch();
+    drop(handles);
+
+    let gc_mid = engine.slotmap_gc_stats();
+    assert_eq!(gc_mid.retired_free, COUNT);
+    assert_eq!(engine.token_audit_snapshot().last_deleted_token, None);
+
+    drop(epoch);
+
+    let gc_end = engine.slotmap_gc_stats();
+    assert_eq!(gc_end.retired_free, 0);
+    assert_eq!(gc_end.pending_free, 0);
+    assert_eq!(gc_end.free_succeeded, COUNT as u64);
+    assert_eq!(engine.metrics_snapshot().active_nodes, 0);
+
+    // 确认 stabilize 后仍稳定。
+    engine.stabilize();
+    assert_eq!(engine.metrics_snapshot().active_nodes, 0);
+}

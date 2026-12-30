@@ -26,7 +26,7 @@ fn bench_split_paths(c: &mut Criterion) {
         group.bench_function(
             BenchmarkId::new("get_only", format!("{count}/{label}")),
             |b| {
-                let mut engine = Engine::new_with_max_height(count + 16);
+                let mut engine = Engine::new();
                 let (_source, tail) = build_linear_chain(&mut engine, count, observed);
                 // 先跑一次，让节点进入 ready 状态（否则首轮会包含完整 stabilize）。
                 black_box(engine.get(&tail));
@@ -38,7 +38,7 @@ fn bench_split_paths(c: &mut Criterion) {
         group.bench_function(
             BenchmarkId::new("recalc_only", format!("{count}/{label}")),
             |b| {
-                let mut engine = Engine::new_with_max_height(count + 16);
+                let mut engine = Engine::new();
                 let (source, tail) = build_linear_chain(&mut engine, count, observed);
                 // 预热一次，避免把首次 stabilize 计入每次迭代。
                 black_box(engine.get(&tail));
@@ -67,7 +67,7 @@ fn bench_stabilize_linear_nodes_simple(c: &mut Criterion) {
                 &(node_count, observed),
                 |b, &(count, observed)| {
                     // 只测“set + get”的增量重算，不把建图成本混进每次迭代。
-                    let mut engine = Engine::new_with_max_height(count + 16);
+                    let mut engine = Engine::new();
                     let (source, tail) = build_linear_chain(&mut engine, count, observed);
                     black_box(engine.get(&tail));
 
@@ -87,7 +87,7 @@ fn bench_stabilize_linear_nodes_simple(c: &mut Criterion) {
 /// ════════════════════════════════════════════════════════════════════════
 /// 真正执行一次“构建链→stabilize→写入→再次 stabilize”的循环，并返回最终值。
 fn run_single_chain(node_count: usize, observed: bool) -> u64 {
-    let mut engine = Engine::new_with_max_height(node_count + 16);
+    let mut engine = Engine::new();
     let (source, tail) = build_linear_chain(&mut engine, node_count, observed);
     // 先确保初始取值无偏差，避免优化器省略。
     let baseline = black_box(engine.get(&tail));

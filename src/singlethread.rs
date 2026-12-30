@@ -107,10 +107,9 @@ use std::backtrace::Backtrace;
 use std::cell::Cell;
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::fmt::Write as _;
 use std::panic::Location;
 use std::rc::Rc;
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 // ─────────────────────────────────────────────────────────────────────────────
 
 pub fn into_ea<T>(x: impl Into<ValOrAnchor<T>>) -> ValOrAnchor<T> {
@@ -247,15 +246,10 @@ impl Engine {
         0
     }
 
-    /// Creates a new Engine with maximum height 256.
+    /// Creates a new Engine.
     pub fn new() -> Self {
-        Self::new_with_max_height(256)
-    }
-
-    /// Creates a new Engine with a custom maximum height.
-    pub fn new_with_max_height(max_height: usize) -> Self {
         let dirty_marks: Rc<RefCell<Vec<NodeKey>>> = Default::default();
-        let graph = Rc::new(Graph2::new(max_height));
+        let graph = Rc::new(Graph2::new());
         let mounter = Mounter {
             graph: graph.clone(),
             dirty_marks: dirty_marks.clone(),
@@ -413,6 +407,12 @@ impl Engine {
         })
     }
     fn update_necessary_children(node: NodeGuard<'_>) {
+        debug_assert!(
+            !node.recalcing.get(),
+            "update_necessary_children: reentrant call while node is recalcing token={:?} debug={}",
+            node.key().raw_token(),
+            node.debug_info_text()
+        );
         if Self::check_observed_raw(node) != ObservedState::Unnecessary {
             // we have another parent still observed, so skip this
             return;
@@ -425,10 +425,7 @@ impl Engine {
             graph2::needs_recalc(node);
             for child in &drained {
                 let child_key = child.key();
-                if node.anchor_locked.get() {
-                    push_pending_dirty(node, child_key);
-                    node.pending_recalc.set(true);
-                } else if let Some(mut anchor_ptr) = unsafe { *node.anchor.get() } {
+                if let Some(mut anchor_ptr) = unsafe { *node.anchor.get() } {
                     unsafe { anchor_ptr.as_mut().dirty(&child_key) };
                 }
             }
@@ -445,14 +442,11 @@ impl Engine {
             return None;
         }
         self.graph.with(|graph| {
-            if graph.has_recalc_pending() || graph.has_pending_free() {
+            if graph.has_recalc_pending() {
                 return None;
             }
             let node = graph.get(anchor.token())?;
             if graph2::recalc_state(node) != RecalcState::Ready {
-                return None;
-            }
-            if node.anchor_locked.get() {
                 return None;
             }
             Some(graph.output_cached(self, node))
@@ -469,11 +463,14 @@ impl Engine {
         let mut retries: u8 = 0;
         loop {
             let node = self.expect_node(graph, key, context);
+            debug_assert!(
+                !node.recalcing.get(),
+                "ready_node: reentrant read while node is recalcing token={:?} debug={}",
+                node.key().raw_token(),
+                node.debug_info_text()
+            );
             if graph2::recalc_state(node) != RecalcState::Ready {
                 graph.queue_recalc(node);
-            } else if node.anchor_locked.get() {
-                node.anchor_locked.set(false);
-                graph.queue_recalc_force(node);
             } else {
                 return node;
             }
@@ -481,7 +478,7 @@ impl Engine {
             retries = retries.saturating_add(1);
             if retries > 3 {
                 panic!(
-                    "slotmap: anchor locked or pending after stabilize {}",
+                    "slotmap: anchor pending after stabilize {}",
                     node.debug_info_text()
                 );
             }
@@ -533,13 +530,7 @@ impl Engine {
         if !self.dirty_marks.borrow().is_empty() {
             return true;
         }
-        let graph_pending = self
-            .graph
-            .with(|graph| graph.has_recalc_pending() || graph.has_pending_free());
-        if graph_pending {
-            return true;
-        }
-        false
+        self.graph.with(|graph| graph.has_recalc_pending())
     }
 
     pub fn get<O: Clone + 'static>(&mut self, anchor: &Anchor<O>) -> O {
@@ -636,9 +627,6 @@ impl Engine {
         }
         self.graph.with(|graph| {
             let anchor_node = self.expect_node(&graph, anchor.token(), "peek_value 读取节点");
-            if anchor_node.anchor_locked.get() {
-                return None;
-            }
             if graph2::recalc_state(anchor_node) != RecalcState::Ready {
                 return None;
             }
@@ -772,84 +760,16 @@ impl Engine {
     /// 用于 EngineContext(Mut)::get 遇到非 Ready 节点的兜底: 动态内部 anchor
     /// (Either/snapshot view_gel 重建)经 request 分支一刚入队但排在 FIFO 后段,
     /// 数值化调度靠"新节点高度最低"排序兜底, FIFO 改为读取点就地跑一遍队列
-    /// 固定点循环(队列耗尽即停; 正在重算的节点 anchor_locked 会被跳过, 无重入)。
+    /// 固定点循环(队列耗尽即停)。
     /// 队列耗尽后仍未 Ready(如脏源尚在 dirty_marks 未 flush)由调用方按原语义 panic。
-
     fn stabilize_with_pending_queue(&self) {
         #[cfg(debug_assertions)]
         trace!("stabilize0");
         self.graph.with(|graph| {
-            // ─────────────────────────────────────────────────────────────
-            // 可选调试：检测 stabilize 是否异常“打转”
-            //
-            // 背景：
-            // - 在某些依赖环/不收敛场景中，recalc 队列会反复 requeue，导致 stabilize 长时间不返回；
-            // - GUI 表现：CPU 满载、事件循环无法退出，必须 kill。
-            //
-            // 用法：
-            // - `ANCHORS_DEBUG_SPIN=1` 开启检测（默认关闭，避免影响性能）。
-            // - `ANCHORS_DEBUG_SPIN_LIMIT=<N>` 可自定义阈值（默认按 active_nodes * 64 放宽，避免启动阶段误报）。
-            //
-            // 输出策略：
-            // - 不再逐步 println（会产生海量日志并影响时序），只在超过阈值时 panic；
-            // - panic 消息包含“最近 N 次出队”的 token + debug_info，便于快速定位闭环。
-            // ─────────────────────────────────────────────────────────────
-            let spin_debug = emg_debug_env::bool_lenient("ANCHORS_DEBUG_SPIN");
-            let mut spin_counter: usize = 0;
-            let spin_limit: usize = if spin_debug {
-                if let Some(v) = emg_debug_env::str_allow_empty("ANCHORS_DEBUG_SPIN_LIMIT") {
-                    v.trim().parse::<usize>().unwrap_or(0)
-                } else {
-                    // 启动阶段/依赖扩展时，合法的高度调整次数可能远超 active_nodes；
-                    // 这里使用更保守的倍数，减少误报。
-                    let active_nodes = graph.active_nodes();
-                    std::cmp::max(5_000, active_nodes.saturating_mul(64))
-                }
-            } else {
-                0
-            };
-
-            ////////////////////////////////////////////////////////////////////////////////
-            // 常数优化: 默认关闭 spin_debug 时不分配 VecDeque。
-            //
-            // 背景:
-            // - `stabilize_with_pending_queue` 是高频路径(每次 click/flush 都会进来)；
-            // - 过去即使没开 `ANCHORS_DEBUG_SPIN`,也会 `with_capacity(32)` 触发一次堆分配；
-            // - 在 list perf 场景下(数百次点击),这会放大 allocator/drop 噪声。
-            ////////////////////////////////////////////////////////////////////////////////
-            let mut spin_last: VecDeque<(u64, String)> = VecDeque::new();
-            if spin_debug {
-                spin_last = VecDeque::with_capacity(32);
-            }
             graph.retry_pending_free();
             while let Some(node) = graph.recalc_pop_next() {
                 // 诊断计数: 调度活动总量(成功弹出的重算节点数)。
                 waiting_record_pop();
-                if spin_debug {
-                    spin_counter = spin_counter.saturating_add(1);
-                    if spin_last.len() == 32 {
-                        spin_last.pop_front();
-                    }
-                    spin_last.push_back((
-                        node.key().raw_token(),
-                        node.debug_info_text(),
-                    ));
-
-                    if spin_limit > 0 && spin_counter > spin_limit {
-                        let mut msg = String::new();
-                        let _ = writeln!(
-                            &mut msg,
-                            "stabilize0 spin detected: 重算次数超过上限 {spin_limit} (count={spin_counter})"
-                        );
-                        let active_nodes = graph.active_nodes();
-                        let _ = writeln!(&mut msg, "active_nodes={active_nodes}");
-                        let _ = writeln!(&mut msg, "recent_recalc (oldest -> newest):");
-                        for (i, (tok, info)) in spin_last.iter().enumerate() {
-                            let _ = writeln!(&mut msg, "  #{i} token={tok} node={info}");
-                        }
-                        panic!("{msg}");
-                    }
-                }
                 // 方案 A M2a: FIFO 队列无"弹出高度 vs 当前高度"漂移问题(无传播),
                 // 出队即重算。
                 let calculation_complete = self.recalculate(graph, node);
@@ -863,7 +783,7 @@ impl Engine {
                 }
             }
             graph.retry_pending_free();
-            if emg_debug_env::bool_lenient("ANCHORS_ACTIVE_NODES_LOG") {
+            if active_nodes_log_enabled() {
                 let rss = Self::current_rss_bytes();
                 let active = graph.active_nodes();
                 let gc_stats = graph.gc_stats();
@@ -895,181 +815,6 @@ impl Engine {
     /// returns false if calculation is still pending
     fn recalculate<'a>(&self, graph: Graph2Guard<'a>, node: NodeGuard<'a>) -> bool {
         let this_anchor = &node.anchor;
-        let mut ecx = EngineContextMut {
-            engine: self,
-            node,
-            graph,
-            pending_on_anchor_get: false,
-            invalid_token_requested: false,
-        };
-        /// ══════════════════════════════════════════════════════════════════════
-        /// 锁严格模式开关：
-        /// - 现在由编译特征 `lock_strict` 控制，默认启用；关闭该特征则彻底禁用严格检测。
-        /// - 在开启特征时仍可用环境变量调节：`ANCHORS_LOCK_STRICT=0` 临时放宽；缺省或非 0 则保持严格。
-        fn lock_strict_enabled() -> bool {
-            #[cfg(feature = "lock_strict")]
-            {
-                static STRICT: OnceLock<bool> = OnceLock::new();
-                return *STRICT.get_or_init(|| {
-                    // 默认严格（true），仅在显式设置为 0/false/off/no 时关闭。
-                    if emg_debug_env::str_allow_empty("ANCHORS_LOCK_STRICT").is_none() {
-                        return true;
-                    }
-                    emg_debug_env::bool_lenient("ANCHORS_LOCK_STRICT")
-                });
-            }
-
-            #[cfg(not(feature = "lock_strict"))]
-            {
-                false
-            }
-        }
-
-        /// ══════════════════════════════════════════════════════════════════════
-        /// 可选调试：`ANCHORS_LOCK_TRACE=1` 时记录锁的来源，帮助定位重入根因。
-        /// 在 strict 模式下 panic 时，会把上一次持锁时的调用栈附带出来。
-        fn lock_trace_enabled() -> bool {
-            static TRACE: OnceLock<bool> = OnceLock::new();
-            *TRACE.get_or_init(|| emg_debug_env::bool_lenient("ANCHORS_LOCK_TRACE"))
-        }
-
-        #[derive(Clone)]
-        struct LockTraceRecord {
-            /// 仅记录定位信息，避免为每一次锁捕获整段回溯导致 RSS 暴涨。
-            info: String,
-        }
-
-        fn lock_trace_store(key: u64, info: String) {
-            if !lock_trace_enabled() {
-                return;
-            }
-            static TRACE_MAP: OnceLock<Mutex<HashMap<u64, LockTraceRecord>>> = OnceLock::new();
-            let record = LockTraceRecord { info: info.clone() };
-            TRACE_MAP
-                .get_or_init(|| Mutex::new(HashMap::default()))
-                .lock()
-                .expect("lock trace poisoned")
-                .insert(key, record);
-            println!("ANCHORS_LOCK_TRACE: lock token={} info={}", key, info);
-        }
-
-        fn lock_trace_take(key: u64) -> Option<String> {
-            if !lock_trace_enabled() {
-                return None;
-            }
-            static TRACE_MAP: OnceLock<Mutex<HashMap<u64, LockTraceRecord>>> = OnceLock::new();
-            let removed = TRACE_MAP
-                .get_or_init(|| Mutex::new(HashMap::default()))
-                .lock()
-                .ok()
-                .and_then(|mut map| map.remove(&key));
-            if let Some(ref info) = removed {
-                println!(
-                    "ANCHORS_LOCK_TRACE: unlock token={} info(first line)={}",
-                    key,
-                    info.info.lines().next().unwrap_or("")
-                );
-            }
-            removed.map(|rec| rec.info)
-        }
-
-        fn lock_trace_peek(key: u64) -> Option<String> {
-            if !lock_trace_enabled() {
-                return None;
-            }
-            static TRACE_MAP: OnceLock<Mutex<HashMap<u64, LockTraceRecord>>> = OnceLock::new();
-            TRACE_MAP
-                .get_or_init(|| Mutex::new(HashMap::default()))
-                .lock()
-                .ok()
-                .and_then(|map| {
-                    map.get(&key).map(|rec| {
-                        // 仅在真正需要报错时才捕获回溯，避免日常路径的高额内存占用。
-                        let bt = Backtrace::force_capture();
-                        format!("{}\n{:?}", rec.info, bt)
-                    })
-                })
-        }
-
-        struct AnchorLockGuard<'a> {
-            trace_key: Option<u64>,
-            node_key: NodeKey,
-            graph: Graph2Guard<'a>,
-        }
-        impl<'a> Drop for AnchorLockGuard<'a> {
-            fn drop(&mut self) {
-                if let Some(node) = self.graph.get(self.node_key) {
-                    node.anchor_locked.set(false);
-                    if debug_requeue_enabled() {
-                        println!(
-                            "REQUEUE check node={:?} pending_recalc={}",
-                            node.debug_info_text(),
-                            node.pending_recalc.get()
-                        );
-                    }
-                    // 若锁期间收到“补偿重算”标记，解锁后再入队自身，既避免重入也不丢更新。
-                    if node.pending_recalc.get() {
-                        if debug_requeue_enabled() {
-                            println!(
-                                "REQUEUE pending node={:?} state_before={:?}",
-                                node.debug_info_text(),
-                                graph2::recalc_state(node),
-                            );
-                        }
-                        node.pending_recalc.set(false);
-                        // 强制入队：跳过 locked/Pending 判定。
-                        self.graph.queue_recalc_force(node);
-                    }
-                }
-                if let Some(key) = self.trace_key.take() {
-                    let _ = lock_trace_take(key);
-                }
-            }
-        }
-
-        if node.anchor_locked.get() {
-            // ╔════════════ 警示：遗留锁可能意味着真实重入缺陷 ════════════╗
-            // ║ STRICT 模式下直接 panic 揭露问题；默认模式下抢占解锁以避免卡死。 ║
-            // ╚═══════════════════════════════════════════════════════════════╝
-            if lock_strict_enabled() {
-                let trace = lock_trace_peek(node.key().raw_token());
-                // 冷路径：把 panic/backtrace 的大块逻辑挪到 out-of-line 函数，减少热路径 i-cache 压力。
-                panic_anchor_locked_strict(node.key().raw_token(), node.debug_info_text(), trace);
-            }
-            let retry = node.recalc_retry.get().saturating_add(1);
-            node.recalc_retry.set(retry);
-            #[allow(clippy::manual_is_multiple_of)]
-            if retry % 8 == 0 {
-                tracing::warn!(
-                    target: "anchors",
-                    "检测到遗留 Anchor 锁，强制解锁后重算: {:?}, retry={}",
-                    node.debug_info_text(),
-                    retry
-                );
-            }
-            node.anchor_locked.set(false);
-        }
-        node.anchor_locked.set(true);
-
-        // 可选调试：设置 `ANCHORS_RECALC_TRACE=1` 可打印正在重算的节点信息，便于跟踪依赖链。
-        if recalc_trace_enabled() {
-            println!("RECALC {:?}", node.debug_info_text());
-        }
-
-        let trace_key = if lock_trace_enabled() {
-            Some(node.key().raw_token())
-        } else {
-            None
-        };
-        if let Some(key) = trace_key {
-            lock_trace_store(key, node.debug_info_text());
-        }
-
-        let _lock_guard = AnchorLockGuard {
-            trace_key,
-            node_key: node.key(),
-            graph,
-        };
 
         // ┌─────────────────────────────────────────────────────────────┐
         // │ 兜底保护：节点可能在入队后被回收（handle_count 归零），       │
@@ -1088,22 +833,49 @@ impl Engine {
             return true;
         };
 
-        // SAFETY:
-        // - 该引用只在本次 recalculate 调用栈内使用；
-        // - anchor_locked=true 约束了重入路径，避免同时存在多个可变引用。
-        let anchor_ref: &mut dyn GenericAnchor = unsafe { anchor_ptr.as_mut() };
-        {
-            // 把之前因借用冲突积累的 dirty 消息在这里一次性补偿。
-            // 刀B: 惰性 Box — None (绝大多数节点) 时零开销跳过。
-            if let Some(pending) = node.pending_dirty.borrow_mut().as_deref_mut() {
-                for child in pending.drain(..) {
-                    anchor_ref.dirty(&child);
+        debug_assert!(
+            !node.recalcing.get(),
+            "recalculate: reentrant recalculate detected on token={:?} node={}",
+            node.key().raw_token(),
+            node.debug_info_text()
+        );
+        node.recalcing.set(true);
+
+        struct RecalcGuard<'a> {
+            node_key: NodeKey,
+            graph: Graph2Guard<'a>,
+        }
+        impl Drop for RecalcGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(node) = self.graph.get(self.node_key) {
+                    node.recalcing.set(false);
                 }
             }
         }
+        let _recalc_guard = RecalcGuard {
+            node_key: node.key(),
+            graph,
+        };
+
+        // 可选调试：设置 `ANCHORS_RECALC_TRACE=1` 可打印正在重算的节点信息，便于跟踪依赖链。
+        if recalc_trace_enabled() {
+            println!("RECALC {:?}", node.debug_info_text());
+        }
+
+        let mut ecx = EngineContextMut {
+            engine: self,
+            node,
+            graph,
+            pending_on_anchor_get: false,
+            invalid_token_requested: false,
+        };
+
+        // SAFETY:
+        // - 该引用只在本次 recalculate 调用栈内使用；
+        // - `recalcing=true` 配合 debug_assert 约束重入路径，避免同时存在多个可变引用。
+        let anchor_ref: &mut dyn GenericAnchor = unsafe { anchor_ptr.as_mut() };
 
         let poll_result = anchor_ref.poll_updated(&mut ecx);
-        node.recalc_retry.set(0);
         let pending_on_anchor_get = ecx.pending_on_anchor_get;
         let invalid_token_requested = ecx.invalid_token_requested;
         let handle_waiting = |poll_debug: Poll| {
@@ -1181,29 +953,8 @@ impl Engine {
                     node.debug_info_text()
                 );
             }
-            Poll::Pending => handle_waiting(Poll::Pending),
             Poll::Updated => {
-                WAITING_STATS
-                    .poll_updated_n
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if debug_parents_enabled() {
-                    let parents = node.clean_parents();
-                    println!(
-                        "UPDATED {:?} parents={}",
-                        node.debug_info_text(),
-                        parents.len()
-                    );
-                }
-                // make sure all parents are marked as dirty, and observed parents are recalculated
-                mark_dirty(graph, node, true);
-                node.last_update.set(Some(self.generation));
-                node.last_ready.set(Some(self.generation));
-                true
-            }
-            Poll::Updated => {
-                WAITING_STATS
-                    .poll_updated_n
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                waiting_record_poll_updated();
                 if debug_parents_enabled() {
                     let parents = node.clean_parents();
                     println!(
@@ -1219,9 +970,7 @@ impl Engine {
                 true
             }
             Poll::Unchanged => {
-                WAITING_STATS
-                    .poll_unchanged_n
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                waiting_record_poll_unchanged();
                 // 方案 A M2b: 值未变也必须放行挂起在本节点上的 Waiting 依赖者
                 // (它们等的是"完成"而非"值变"; 不发 dirty, 依赖者 re-poll 时用
                 // read_gen 判定自然得出 Unchanged)。
@@ -1230,37 +979,6 @@ impl Engine {
                 true
             }
         }
-    }
-
-    /// Returns a debug string containing the current state of the recomputation graph.
-    pub fn debug_state(&self) -> String {
-        // for (node_id, _) in nodes.iter() {
-        //     let node = self.graph.get(node_id).unwrap();
-        //     let necessary = if self.graph.is_necessary(node_id) {
-        //         "necessary"
-        //     } else {
-        //         "   --    "
-        //     };
-        //     let observed = if Self::check_observed_raw(node) == ObservedState::Observed {
-        //         "observed"
-        //     } else {
-        //         "   --   "
-        //     };
-        //     let state = match self.to_recalculate.borrow_mut().state(node_id) {
-        //         RecalcState::NeedsRecalc => "NeedsRecalc  ",
-        //         RecalcState::PendingRecalc => "PendingRecalc",
-        //         RecalcState::Ready => "Ready        ",
-        //     };
-        //     debug += &format!(
-        //         "{:>80}  {}  {}  {}\n",
-        //         node.debug_info.get().to_string(),
-        //         necessary,
-        //         observed,
-        //         state
-        //     );
-        // }
-        // debug
-        "".to_string()
     }
 
     /// 导出指定若干 AnchorToken 作为根的依赖图，生成 GraphViz DOT 文本
@@ -1309,7 +1027,7 @@ impl Engine {
                             // 例如："file.rs:123:45\nname"
                             format!("{}\n{}", loc, name)
                         }
-                        None => dbg._to_string(),
+                        None => dbg.to_display(),
                     };
                     let slot_id = format!("{:?}", tok.ptr).replace('"', "\\\"");
                     let slot_token = node.slot_token.get();
@@ -1409,7 +1127,7 @@ impl Engine {
                     let dbg = node.debug_info_of();
                     let default_label = match dbg.location {
                         Some((name, loc)) => format!("{}\n{}", loc, name),
-                        None => dbg._to_string(),
+                        None => dbg.to_display(),
                     };
                     let mut label = names.get(&tok).cloned().unwrap_or(default_label);
                     let slot_id = format!("{:?}", tok.ptr).replace('"', "\\\"");
@@ -1543,17 +1261,9 @@ fn debug_request_enabled() -> bool {
 }
 
 #[inline]
-fn debug_requeue_enabled() -> bool {
-    #[cfg(debug_assertions)]
-    {
-        static ENABLED: OnceLock<bool> = OnceLock::new();
-        *ENABLED.get_or_init(|| emg_debug_env::bool_lenient("ANCHORS_DEBUG_REQUEUE"))
-    }
-
-    #[cfg(not(debug_assertions))]
-    {
-        false
-    }
+fn active_nodes_log_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| emg_debug_env::bool_lenient("ANCHORS_ACTIVE_NODES_LOG"))
 }
 
 #[inline]
@@ -1570,12 +1280,6 @@ fn recalc_trace_enabled() -> bool {
     }
 }
 
-// 全局可用的锁 trace 开关，供 mark_dirty 等非 recalc 路径复用。
-fn lock_trace_enabled() -> bool {
-    static TRACE: OnceLock<bool> = OnceLock::new();
-    *TRACE.get_or_init(|| emg_debug_env::bool_lenient("ANCHORS_LOCK_TRACE"))
-}
-
 #[inline]
 fn debug_pending_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
@@ -1586,29 +1290,6 @@ fn debug_pending_enabled() -> bool {
 fn debug_parents_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| emg_debug_env::bool_lenient("ANCHORS_DEBUG_PARENTS"))
-}
-
-/// ══════════════════════════════════════════════════════════════════════
-/// STRICT 模式下的“重入锁”panic（冷路径）
-///
-/// 背景：
-/// - `Engine::recalculate` 是极热函数；
-/// - 但 “anchor_locked 且 strict=on” 属于极少发生的灾难性路径（应当尽快暴露根因）。
-///
-/// 目标：
-/// - 把大段 format/backtrace/panic 逻辑挪到冷函数中，减少热路径的指令体积与 i-cache 压力；
-/// - 行为保持不变：一旦命中 strict 重入，立刻 panic，并附带足够定位信息。
-/// ══════════════════════════════════════════════════════════════════════
-#[cold]
-#[inline(never)]
-fn panic_anchor_locked_strict(token: u64, node_debug: String, trace: Option<String>) -> ! {
-    let trace = trace.unwrap_or_else(|| {
-        "未记录 trace，请开启 ANCHORS_LOCK_TRACE 以获取更多定位信息".to_string()
-    });
-    let bt_now = Backtrace::force_capture();
-    panic!(
-        "slotmap: detected anchor_locked while strict mode enabled,疑似重入缺陷 token={token} node={node_debug}\n上次持锁位置: {trace}\n当前回溯:\n{bt_now:?}",
-    );
 }
 
 // skip_self = true indicates output has *definitely* changed, but node has been recalculated
@@ -1647,67 +1328,71 @@ pub struct WaitingStatsSnapshot {
 }
 
 struct WaitingStats {
-    pending_branch: std::sync::atomic::AtomicU64,
-    parked: std::sync::atomic::AtomicU64,
-    wake_by_mark_dirty: std::sync::atomic::AtomicU64,
-    wake_by_child_ready: std::sync::atomic::AtomicU64,
-    recalc_pops: std::sync::atomic::AtomicU64,
-    stabilize_rounds: [std::sync::atomic::AtomicU64; 9],
+    pending_branch: Cell<u64>,
+    parked: Cell<u64>,
+    wake_by_mark_dirty: Cell<u64>,
+    wake_by_child_ready: Cell<u64>,
+    recalc_pops: Cell<u64>,
+    stabilize_rounds: [Cell<u64>; 9],
     // S2 调查(2026-09-12)沉淀: poll 结果与 request 判定分布。
     // - poll_updated_n/poll_unchanged_n: 区分"真产出"与"必要值计算后未变"(SAC 本质成本);
     // - req_*: request_node 判定分布(not_ready 高 = park 往返活动面)。
     // 用途: 调度侧任何改动的行为面观测(n400 参考值见 docs/perf 与
     // .scratch/engine-optimization/research/s209-s2-evaluation-set-investigation.md)。
-    poll_updated_n: std::sync::atomic::AtomicU64,
-    poll_unchanged_n: std::sync::atomic::AtomicU64,
-    req_updated: std::sync::atomic::AtomicU64,
-    req_unchanged: std::sync::atomic::AtomicU64,
-    req_not_ready: std::sync::atomic::AtomicU64,
+    poll_updated_n: Cell<u64>,
+    poll_unchanged_n: Cell<u64>,
+    req_updated: Cell<u64>,
+    req_unchanged: Cell<u64>,
+    req_not_ready: Cell<u64>,
 }
-static WAITING_STATS: WaitingStats = WaitingStats {
-    pending_branch: std::sync::atomic::AtomicU64::new(0),
-    parked: std::sync::atomic::AtomicU64::new(0),
-    wake_by_mark_dirty: std::sync::atomic::AtomicU64::new(0),
-    wake_by_child_ready: std::sync::atomic::AtomicU64::new(0),
-    recalc_pops: std::sync::atomic::AtomicU64::new(0),
-    stabilize_rounds: [const { std::sync::atomic::AtomicU64::new(0) }; 9],
-    poll_updated_n: std::sync::atomic::AtomicU64::new(0),
-    poll_unchanged_n: std::sync::atomic::AtomicU64::new(0),
-    req_updated: std::sync::atomic::AtomicU64::new(0),
-    req_unchanged: std::sync::atomic::AtomicU64::new(0),
-    req_not_ready: std::sync::atomic::AtomicU64::new(0),
-};
+
+impl WaitingStats {
+    const fn new() -> Self {
+        Self {
+            pending_branch: Cell::new(0),
+            parked: Cell::new(0),
+            wake_by_mark_dirty: Cell::new(0),
+            wake_by_child_ready: Cell::new(0),
+            recalc_pops: Cell::new(0),
+            stabilize_rounds: [const { Cell::new(0) }; 9],
+            poll_updated_n: Cell::new(0),
+            poll_unchanged_n: Cell::new(0),
+            req_updated: Cell::new(0),
+            req_unchanged: Cell::new(0),
+            req_not_ready: Cell::new(0),
+        }
+    }
+}
+
+thread_local! {
+    static WAITING_STATS: WaitingStats = const { WaitingStats::new() };
+}
+
+#[inline]
+fn bump_cell(cell: &Cell<u64>) {
+    cell.set(cell.get() + 1);
+}
 
 #[inline]
 fn waiting_record_pending_branch() {
-    WAITING_STATS
-        .pending_branch
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    WAITING_STATS.with(|s| bump_cell(&s.pending_branch));
 }
 #[inline]
 fn waiting_record_park() {
-    WAITING_STATS
-        .parked
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    WAITING_STATS.with(|s| bump_cell(&s.parked));
 }
 /// M2b: wake_waiting_dependents(graph2)使用的跨模块计数入口。
 #[inline]
 pub(crate) fn waiting_record_wake_by_child_ready() {
-    WAITING_STATS
-        .wake_by_child_ready
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    WAITING_STATS.with(|s| bump_cell(&s.wake_by_child_ready));
 }
 #[inline]
 fn waiting_record_wake() {
-    WAITING_STATS
-        .wake_by_mark_dirty
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    WAITING_STATS.with(|s| bump_cell(&s.wake_by_mark_dirty));
 }
 #[inline]
 fn waiting_record_pop() {
-    WAITING_STATS
-        .recalc_pops
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    WAITING_STATS.with(|s| bump_cell(&s.recalc_pops));
 }
 #[inline]
 fn waiting_record_rounds(rounds: usize, overflowed: bool) {
@@ -1716,7 +1401,27 @@ fn waiting_record_rounds(rounds: usize, overflowed: bool) {
     } else {
         rounds.saturating_sub(1).min(7)
     };
-    WAITING_STATS.stabilize_rounds[idx].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    WAITING_STATS.with(|s| bump_cell(&s.stabilize_rounds[idx]));
+}
+#[inline]
+fn waiting_record_poll_updated() {
+    WAITING_STATS.with(|s| bump_cell(&s.poll_updated_n));
+}
+#[inline]
+fn waiting_record_poll_unchanged() {
+    WAITING_STATS.with(|s| bump_cell(&s.poll_unchanged_n));
+}
+#[inline]
+fn waiting_record_req_updated() {
+    WAITING_STATS.with(|s| bump_cell(&s.req_updated));
+}
+#[inline]
+fn waiting_record_req_unchanged() {
+    WAITING_STATS.with(|s| bump_cell(&s.req_unchanged));
+}
+#[inline]
+fn waiting_record_req_not_ready() {
+    WAITING_STATS.with(|s| bump_cell(&s.req_not_ready));
 }
 
 /// 读取调度活动诊断计数, 供宿主程序在退出路径显式打印(env 门控在宿主侧)。
@@ -1733,24 +1438,19 @@ pub fn anchor_type_histogram() -> Vec<(String, usize)> {
 }
 
 pub fn waiting_stats_snapshot() -> WaitingStatsSnapshot {
-    use std::sync::atomic::Ordering::Relaxed;
-    let stabilize_rounds = WAITING_STATS
-        .stabilize_rounds
-        .each_ref()
-        .map(|c| c.load(Relaxed));
-    WaitingStatsSnapshot {
-        pending_branch: WAITING_STATS.pending_branch.load(Relaxed),
-        parked: WAITING_STATS.parked.load(Relaxed),
-        wake_by_mark_dirty: WAITING_STATS.wake_by_mark_dirty.load(Relaxed),
-        wake_by_child_ready: WAITING_STATS.wake_by_child_ready.load(Relaxed),
-        recalc_pops: WAITING_STATS.recalc_pops.load(Relaxed),
-        stabilize_rounds,
-        poll_updated_n: WAITING_STATS.poll_updated_n.load(Relaxed),
-        poll_unchanged_n: WAITING_STATS.poll_unchanged_n.load(Relaxed),
-        req_updated: WAITING_STATS.req_updated.load(Relaxed),
-        req_unchanged: WAITING_STATS.req_unchanged.load(Relaxed),
-        req_not_ready: WAITING_STATS.req_not_ready.load(Relaxed),
-    }
+    WAITING_STATS.with(|s| WaitingStatsSnapshot {
+        pending_branch: s.pending_branch.get(),
+        parked: s.parked.get(),
+        wake_by_mark_dirty: s.wake_by_mark_dirty.get(),
+        wake_by_child_ready: s.wake_by_child_ready.get(),
+        recalc_pops: s.recalc_pops.get(),
+        stabilize_rounds: s.stabilize_rounds.each_ref().map(Cell::get),
+        poll_updated_n: s.poll_updated_n.get(),
+        poll_unchanged_n: s.poll_unchanged_n.get(),
+        req_updated: s.req_updated.get(),
+        req_unchanged: s.req_unchanged.get(),
+        req_not_ready: s.req_not_ready.get(),
+    })
 }
 
 fn mark_dirty<'a>(graph: Graph2Guard<'a>, node: NodeGuard<'a>, skip_self: bool) {
@@ -1767,120 +1467,95 @@ fn mark_dirty<'a>(graph: Graph2Guard<'a>, node: NodeGuard<'a>, skip_self: bool) 
         }
         let child = node.key();
         node.drain_parents(|parent| {
-            if parent.anchor_locked.get() {
-                // 父节点正在重算，记录一次补偿重算请求，解锁后再统一入队，避免 strict 模式下的重入 panic。
-                push_pending_dirty(parent, child);
-                parent.pending_recalc.set(true);
-                if debug_dirty_flow_enabled() {
-                    println!(
-                        "DIRTY flow skip queue (parent locked) child={:?} parent={:?}",
-                        node.debug_info_text(),
-                        parent.debug_info_text()
-                    );
-                }
-                if lock_trace_enabled() {
-                    tracing::warn!(
-                        target: "anchors",
-                        "skip queue_recalc: parent locked; child={:?} parent={:?}",
-                        node.debug_info_text(),
-                        parent.debug_info_text()
-                    );
-                }
-                // 直接补偿入队一次：如果当下锁未释放，队列弹出时会跳过，等解锁后可正常重算。
-                waiting_record_wake();
-                graph.queue_recalc_force(parent);
-                return;
-            }
+            debug_assert!(
+                !parent.recalcing.get(),
+                "mark_dirty: reentrant dirty on recalcing parent token={:?} debug={}",
+                parent.key().raw_token(),
+                parent.debug_info_text()
+            );
 
-            // 常规路径：父节点未锁定时，直接下发 dirty，避免写入 pending_dirty 再补偿。
             if let Some(mut anchor_ptr) = unsafe { *parent.anchor.get() } {
                 unsafe { anchor_ptr.as_mut().dirty(&child) };
             }
 
-            waiting_record_wake();
-            graph.queue_recalc(parent);
-            mark_dirty0(graph, parent);
+            mark_dirty0_impl(graph, parent, true);
         });
     } else {
         mark_dirty0(graph, node);
     }
 }
 
-fn push_pending_dirty(parent: NodeGuard<'_>, child: NodeKey) {
-    let mut pending = parent.pending_dirty.borrow_mut();
-    // 刀B: 首次 deferred dirty 才分配 Box (低频补偿路径)
-    let pending = pending.get_or_insert_with(|| Box::default());
-    if !pending.contains(&child) {
-        pending.push(child);
-        if debug_dirty_flow_enabled() {
-            println!(
-                "PENDING_DIRTY child={:?} ({}) -> parent={:?} ({})",
-                child.raw_token(),
-                unsafe { child.ptr.lookup_unchecked() }.debug_info_text(),
-                parent.key().raw_token(),
-                parent.debug_info_text()
-            );
-        }
-    }
-}
-
 #[inline(never)]
 fn mark_dirty0<'a>(graph: Graph2Guard<'a>, next: NodeGuard<'a>) {
+    mark_dirty0_impl(graph, next, false);
+}
+
+fn mark_dirty0_impl<'a>(graph: Graph2Guard<'a>, next: NodeGuard<'a>, from_parent_edge: bool) {
     #[cfg(debug_assertions)]
     trace!("mark_dirty0 {:?}", next);
+    debug_assert!(
+        !next.recalcing.get(),
+        "mark_dirty0: reentrant dirty on recalcing node token={:?} debug={}",
+        next.key().raw_token(),
+        next.debug_info_text()
+    );
     let id = next.key();
     ////////////////////////////////////////////////////////////////////////////////
-    // 标脏时的依赖者传播(方案 A M2a 修正):
+    // 标脏时的依赖者传播(方案 A M2a 修正 + B1 菱形 DAG 修复):
     //
-    // - 数值化调度时代, observed 节点只入队自己、不递归依赖者 — 依赖者的重算
-    //   顺序由高度序兜底(pop 序恒为 child -> parent), "依赖者读到中间态"的
-    //   窗口不可达, 延迟到值真变时再通知(recalculate 完成点 mark_dirty)是纯优化;
-    // - FIFO 调度(M2a 起)没有高度序兜底: B 入队期间, 依赖者 E 仍是 Ready 旧态,
-    //   若 E 的依赖者 P 恰在此时 poll 并 request(E) 判 Updated, get 会读到
-    //   "E Ready 但 E 的内部依赖 B Pending" 的中间态, 触发 get 契约 panic
-    //   (实证: for_each_state insert_middle 首击, Either::output 内部 get)。
-    // - 因此 observed 分支也必须同步向依赖者传播标脏(先 queue(child) 再
-    //   queue(parents), FIFO 顺序内含因果序); 对数值化语义完全兼容(高度序不变,
-    //   仅队列多出提前条目, 依赖者 Pending 白跑一次由 requeue 吸收)。
+    // - 必须对每条入边都调用 `parent.anchor.dirty(&id)`（父节点靠边级 token 追踪脏源）；
+    // - `mark_dirty0_impl` 统一拥有 `queue_recalc` / `needs_recalc` 权限（调用前不预入队）；
+    // - 若节点已处于 `Pending`，不再重复入队或向上递归，消除菱形 DAG 下的 O(路径数) 指数遍历；
+    // - 沿父边到达的 `Unnecessary` 父节点仍按历史语义入队（不继续向上递归），
+    //   避免拉取子图退化为 `Needed` 导致多次 park/restart。
     ////////////////////////////////////////////////////////////////////////////////
     let propagate_to_parents = |next: &NodeGuard<'a>| {
         next.for_each_parent(|parent| {
-            if parent.anchor_locked.get() {
-                // 父节点正在重算：只记录 dirty，等待解锁后补偿入队。
-                push_pending_dirty(parent, id);
-                parent.pending_recalc.set(true);
-                waiting_record_wake();
-                graph.queue_recalc_force(parent);
-                return;
+            if debug_dirty_flow_enabled() {
+                println!(
+                    "DIRTY flow child={:?} -> parent={:?}",
+                    next.debug_info_text(),
+                    parent.debug_info_text()
+                );
             }
-
-            // 常规路径：直接下发 dirty，避免写入 pending_dirty 再补偿。
             if let Some(mut anchor_ptr) = unsafe { *parent.anchor.get() } {
                 unsafe { anchor_ptr.as_mut().dirty(&id) };
             }
-
-            waiting_record_wake();
-            graph.queue_recalc(parent);
-            mark_dirty0(graph, parent);
+            mark_dirty0_impl(graph, parent, true);
         });
     };
     if Engine::check_observed_raw(next) != ObservedState::Unnecessary {
-        // 如果节点当前正处于重算（anchor_locked=true），说明父链路已在调用栈上，无需再次入队以免触发重入检测。
-        if !next.anchor_locked.get() {
-            waiting_record_wake();
-            graph.queue_recalc(next);
+        if graph2::recalc_state(next) == RecalcState::Pending {
+            return;
         }
+        waiting_record_wake();
+        graph.queue_recalc(next);
         propagate_to_parents(&next);
-    } else if graph2::recalc_state(next) == RecalcState::Ready {
-        graph2::needs_recalc(next);
-        if debug_mark_enabled() {
-            println!(
-                "mark_dirty0 unnecessary node={:?} parents={}",
-                next.debug_info_text(),
-                next.parents_len()
-            );
+    } else if from_parent_edge {
+        if graph2::recalc_state(next) == RecalcState::Pending {
+            return;
         }
-        propagate_to_parents(&next);
+        waiting_record_wake();
+        graph.queue_recalc(next);
+    } else {
+        match graph2::recalc_state(next) {
+            RecalcState::Waiting => {
+                waiting_record_wake();
+                graph.queue_recalc(next);
+            }
+            RecalcState::Ready => {
+                graph2::needs_recalc(next);
+                if debug_mark_enabled() {
+                    println!(
+                        "mark_dirty0 unnecessary node={:?} parents={}",
+                        next.debug_info_text(),
+                        next.parents_len()
+                    );
+                }
+                propagate_to_parents(&next);
+            }
+            RecalcState::Needed | RecalcState::Pending => {}
+        }
     }
 }
 
@@ -2006,11 +1681,11 @@ impl<'eng, 'gg> UpdateContext for EngineContextMut<'eng, 'gg> {
                     let slot_debug = unsafe { token.ptr.lookup_unchecked() };
                     let slot_token = slot_debug.slot_token.get();
                     let slot_anchor_none = unsafe { (&*slot_debug.anchor.get()).is_none() };
-                    let slot_anchor_locked = slot_debug.anchor_locked.get();
+                    let slot_recalcing = slot_debug.recalcing.get();
                     let slot_dbg_info = slot_debug.debug_info_text();
 
                     eprintln!(
-                        "[anchors][invalid_token][request] parent_token={} parent={} child_token={} output_type={} necessary={} caller={}:{}:{} audit_next_token={} audit_last_deleted={:?} seen={} slot_token={} slot_anchor_none={} slot_anchor_locked={} slot_debug={}",
+                        "[anchors][invalid_token][request] parent_token={} parent={} child_token={} output_type={} necessary={} caller={}:{}:{} audit_next_token={} audit_last_deleted={:?} seen={} slot_token={} slot_anchor_none={} slot_recalcing={} slot_debug={}",
                         self.node.key().raw_token(),
                         self.node.debug_info_text(),
                         raw_token,
@@ -2024,7 +1699,7 @@ impl<'eng, 'gg> UpdateContext for EngineContextMut<'eng, 'gg> {
                         count,
                         slot_token,
                         slot_anchor_none,
-                        slot_anchor_locked,
+                        slot_recalcing,
                         slot_dbg_info
                     );
                 }
@@ -2145,9 +1820,7 @@ impl<'eng, 'gg> EngineContextMut<'eng, 'gg> {
         let self_is_necessary = Engine::check_observed_raw(self.node) != ObservedState::Unnecessary;
 
         if graph2::recalc_state(child) != RecalcState::Ready {
-            WAITING_STATS
-                .req_not_ready
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            waiting_record_req_not_ready();
             child.add_clean_parent(self.node);
             self.pending_on_anchor_get = true;
             self.graph.queue_recalc(child);
@@ -2164,7 +1837,8 @@ impl<'eng, 'gg> EngineContextMut<'eng, 'gg> {
             if necessary && self_is_necessary {
                 self.node.add_necessary_child(child);
             }
-            self.defer_or_pending(child, necessary, self_is_necessary)
+            waiting_record_pending_branch();
+            Poll::Pending
         } else {
             ////////////////////////////////////////////////////////////////////////////////
             // 方案 A M1: C Ready 时一律走边级 read_gen 判定。
@@ -2183,9 +1857,7 @@ impl<'eng, 'gg> EngineContextMut<'eng, 'gg> {
             match (child.last_update.get(), read_gen) {
                 (Some(a), Some(v)) if a > v => {
                     // 消费了新版本: 写回边级记忆, 下次同值比较可判 Unchanged。
-                    WAITING_STATS
-                        .req_updated
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    waiting_record_req_updated();
                     child.set_parent_link_read_gen(self.node.idx(), Some(a));
                     Poll::Updated
                 }
@@ -2193,9 +1865,7 @@ impl<'eng, 'gg> EngineContextMut<'eng, 'gg> {
                 // (C 在本轮 stabilize 内刚 Updated, poll 应看到新值)。
                 (Some(a), Some(v)) if a == v && v == self.engine.generation => Poll::Updated,
                 (Some(_), Some(_)) => {
-                    WAITING_STATS
-                        .req_unchanged
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    waiting_record_req_unchanged();
                     Poll::Unchanged
                 }
                 // 边无版本记忆(P 从未完成过, read_gen=None)且 C 已有时间戳: 首读,
@@ -2210,19 +1880,6 @@ impl<'eng, 'gg> EngineContextMut<'eng, 'gg> {
                 (None, _) => Poll::Updated,
             }
         }
-    }
-
-    fn defer_or_pending(
-        &mut self,
-        child: NodeGuard<'gg>,
-        necessary: bool,
-        self_is_necessary: bool,
-    ) -> Poll {
-        // 方案 A M4: pending_requests 重试表已随 anchors_pending_queue feature 移除,
-        // 挂起唤醒由 M2b 的 Waiting 机制承载; 保守分支统一返回 Pending。
-        let _ = (child, necessary, self_is_necessary);
-        waiting_record_pending_branch();
-        Poll::Pending
     }
 }
 
@@ -2253,7 +1910,7 @@ impl<I: AnchorInner<Engine> + 'static> GenericAnchor for I {
             type_info: std::any::type_name::<I>(),
         };
         #[cfg(debug_assertions)]
-        trace!("debug_info: {:?}", &ad._to_string());
+        trace!("debug_info: {:?}", &ad.to_display());
         ad
     }
 }
@@ -2270,9 +1927,5 @@ impl AnchorDebugInfo {
             Some((name, location)) => format!("{} ({})", location, name),
             None => self.type_info.to_string(),
         }
-    }
-    // 兼容旧日志调用
-    pub fn _to_string(&self) -> String {
-        self.to_display()
     }
 }

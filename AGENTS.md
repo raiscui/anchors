@@ -24,7 +24,6 @@
 `cargo test singlethread::test::test_readme_example -- --exact`.
 性能回归执行 `cargo bench --bench stabilize_linear_nodes_simple`.
 如需 Criterion 网页报告, 附加 `--features html_reports`.
-SlotMap 流程建议跑 `cargo test --test slotmap_pending_requests --features anchors_pending_queue`（pending queue 默认关闭）。
 
 ## 编码风格与命名约定
 `Cargo.toml` 配置 `edition = "2024"`, 需在 nightly 下编译.
@@ -62,7 +61,5 @@ PR 描述应包含动机、影响面与运行命令.
 - 若出现历史版本（如 `task_plan_*.md`）,连续学习结束后移动到 `anchors/archive/`.
 
 ## 安全与配置提示
-`lock_strict` 默认启用, `ANCHORS_LOCK_STRICT` 非 0 时阻断重入缺陷.
 `Engine::export_dot_from_tokens` 仅在可信环境调用, 避免泄露图谱.
-排查死循环或残留节点时可开启 `ANCHORS_DEBUG_SPIN`.
 需要长程监控时再启用 `ANCHORS_ACTIVE_NODES_LOG`.

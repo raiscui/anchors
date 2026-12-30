@@ -24,7 +24,7 @@ fn stabilize_linear_nodes_simple(c: &mut Criterion) {
                 ),
                 &(*node_count, *observed),
                 |b, (node_count, observed)| {
-                    let mut engine = Engine::new_with_max_height(1003);
+                    let mut engine = Engine::new();
                     let first_num = Var::new(0u64);
                     let mut node = first_num.watch();
                     for _ in 0..*node_count {
@@ -60,7 +60,7 @@ fn stabilize_linear_nodes_cutoff(c: &mut Criterion) {
                 ),
                 &(*node_count, *observed),
                 |b, (node_count, observed)| {
-                    let mut engine = Engine::new_with_max_height(1003);
+                    let mut engine = Engine::new();
                     let first_num = Var::new(0u64);
                     let node = first_num.watch();
                     let node = node.map(|val| black_box(val) - black_box(val) + 1);
@@ -108,7 +108,7 @@ fn stabilize_linear_nodes_not_cutoff(c: &mut Criterion) {
                 ),
                 &(*node_count, *observed),
                 |b, (node_count, observed)| {
-                    let mut engine = Engine::new_with_max_height(1003);
+                    let mut engine = Engine::new();
                     let first_num = Var::new(0u64);
                     let node = first_num.watch();
                     let mut node = node.map(|val| black_box(val) - black_box(val) + 1);
@@ -156,7 +156,7 @@ fn var_either_anchor3(c: &mut Criterion) {
                 ),
                 &(*node_count, *observed),
                 |b, (node_count, observed)| {
-                    let mut engine = Engine::new_with_max_height(2006);
+                    let mut engine = Engine::new();
                     let first_num = Var::new(0u64);
                     let mut node = first_num.watch();
 
@@ -196,7 +196,7 @@ fn var_either_anchor_def(c: &mut Criterion) {
                 ),
                 &(*node_count, *observed),
                 |b, (node_count, observed)| {
-                    let mut engine = Engine::new_with_max_height(2006);
+                    let mut engine = Engine::new();
                     let first_num = VarVOA::new(0u64);
                     let mut node = first_num.watch();
 
@@ -234,7 +234,7 @@ fn var_either_anchor_def_either(c: &mut Criterion) {
                 ),
                 &(*node_count, *observed),
                 |b, (node_count, observed)| {
-                    let mut engine = Engine::new_with_max_height(2006);
+                    let mut engine = Engine::new();
                     let first_num = VarVOA::new(0u64);
                     let mut node = first_num.watch();
 
@@ -273,7 +273,7 @@ fn var_either_anchor2(c: &mut Criterion) {
                 ),
                 &(*node_count, *observed),
                 |b, (node_count, observed)| {
-                    let mut engine = Engine::new_with_max_height(2006);
+                    let mut engine = Engine::new();
                     let first_num = Var::new(0u64);
                     let mut node = first_num.watch();
 
@@ -311,7 +311,7 @@ fn var_either_anchor(c: &mut Criterion) {
                 ),
                 &(*node_count, *observed),
                 |b, (node_count, observed)| {
-                    let mut engine = Engine::new_with_max_height(1003);
+                    let mut engine = Engine::new();
                     let first_num = Var::new(0u64);
                     let node = first_num.watch();
 
@@ -357,7 +357,7 @@ fn vector_anchor(c: &mut Criterion) {
                 ),
                 &(*node_count, *observed),
                 |b, (node_count, observed)| {
-                    let mut engine = Engine::new_with_max_height(1003);
+                    let mut engine = Engine::new();
                     let first_num = Var::new(0u64);
                     let node = first_num.watch();
 
@@ -404,7 +404,7 @@ fn sm_vector_anchor(c: &mut Criterion) {
                 ),
                 &(*node_count, *observed),
                 |b, (node_count, observed)| {
-                    let mut engine = Engine::new_with_max_height(1003);
+                    let mut engine = Engine::new();
                     let first_num = Var::new(0u64);
                     let node = first_num.watch();
 
@@ -450,7 +450,7 @@ fn ord_map_anchor(c: &mut Criterion) {
                 ),
                 &(*node_count, *observed),
                 |b, (node_count, observed)| {
-                    let mut engine = Engine::new_with_max_height(1003);
+                    let mut engine = Engine::new();
                     let first_num = Var::new(0u64);
                     let node = first_num.watch();
 

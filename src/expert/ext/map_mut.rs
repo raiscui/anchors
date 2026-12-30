@@ -1,6 +1,22 @@
 use crate::expert::AnchorHandle;
 use crate::expert::{Anchor, AnchorInner, Engine, OutputContext, Poll, UpdateContext};
 use std::panic::Location;
+#[cfg(debug_assertions)]
+use std::sync::OnceLock;
+
+#[cfg(debug_assertions)]
+#[inline]
+fn debug_map_mut_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| emg_debug_env::bool_lenient("ANCHORS_DEBUG_MAP_MUT"))
+}
+
+#[cfg(debug_assertions)]
+#[inline]
+fn debug_degrade_on_invalid_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| emg_debug_env::bool_lenient("ANCHORS_DEBUG_DEGRADE_ON_INVALID"))
+}
 
 pub struct MapMut<A, F, Out> {
     pub(super) f: F,
@@ -60,11 +76,10 @@ macro_rules! impl_tuple_map_mut {
                 let mut found_invalid = false;
                 let mut found_updated = false;
                 #[cfg(debug_assertions)]
-                let debug_map_mut = emg_debug_env::bool_lenient("ANCHORS_DEBUG_MAP_MUT")
+                let debug_map_mut = debug_map_mut_enabled()
                     && self.location.file().ends_with("node_builder.rs");
                 #[cfg(debug_assertions)]
-                let debug_degrade =
-                    emg_debug_env::bool_lenient("ANCHORS_DEBUG_DEGRADE_ON_INVALID");
+                let debug_degrade = debug_degrade_on_invalid_enabled();
                 #[cfg(debug_assertions)]
                 let mut invalid_inputs: Option<
                     Vec<<<E as Engine>::AnchorHandle as AnchorHandle>::Token>,

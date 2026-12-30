@@ -3,7 +3,7 @@
  *  - 标签：根据编译特征自动命名为 slotmap_on / slotmap_off，便于跨两次构建对比。
  *  - 用法：
  *      默认（slotmap 开启）：cargo bench -p anchors --bench slotmap_feature_overhead
- *      关闭特征对照：cargo bench -p anchors --no-default-features --features generic_size_voa,lock_strict --bench slotmap_feature_overhead
+ *      关闭特征对照：cargo bench -p anchors --no-default-features --features generic_size_voa --bench slotmap_feature_overhead
  *    将两次输出的中位值进行对比即可看到开关差异。
  */
 

@@ -71,14 +71,6 @@ struct FreeTraceConfig {
     backtrace: bool,
 }
 
-#[derive(Debug)]
-struct TokenTraceConfig {
-    enabled: bool,
-    token_filter: Option<u64>,
-    match_substr: Option<&'static str>,
-    backtrace: bool,
-}
-
 impl FreeTraceConfig {
     fn from_env() -> Self {
         ////////////////////////////////////////////////////////////////////////////////
@@ -127,70 +119,16 @@ fn free_trace_cfg() -> &'static FreeTraceConfig {
     CFG.get_or_init(FreeTraceConfig::from_env)
 }
 
-impl TokenTraceConfig {
-    fn from_env(prefix: &str) -> Self {
-        let enabled = emg_debug_env::bool_strict(prefix);
-
-        let token_key = format!("{prefix}_TOKEN");
-        let token_filter = emg_debug_env::u64_opt(token_key.as_str());
-
-        let match_key = format!("{prefix}_MATCH");
-        let match_substr = emg_debug_env::str_non_empty(match_key.as_str());
-
-        let backtrace_key = format!("{prefix}_BACKTRACE");
-        let backtrace = emg_debug_env::bool_strict(backtrace_key.as_str());
-
-        Self {
-            enabled,
-            token_filter,
-            match_substr,
-            backtrace,
-        }
-    }
-
-    #[inline]
-    fn should_log(&self, token: u64, debug_info: &str) -> bool {
-        if !self.enabled {
-            return false;
-        }
-        if let Some(filter) = self.token_filter {
-            if token != filter {
-                return false;
-            }
-        }
-        if let Some(substr) = self.match_substr {
-            if !debug_info.contains(substr) {
-                return false;
-            }
-        }
-        true
-    }
-}
-
-fn remove_trace_cfg() -> &'static TokenTraceConfig {
-    static CFG: OnceLock<TokenTraceConfig> = OnceLock::new();
-    CFG.get_or_init(|| TokenTraceConfig::from_env("ANCHORS_TRACE_REMOVE"))
-}
-
-fn reuse_trace_cfg() -> &'static TokenTraceConfig {
-    static CFG: OnceLock<TokenTraceConfig> = OnceLock::new();
-    CFG.get_or_init(|| TokenTraceConfig::from_env("ANCHORS_TRACE_REUSE"))
-}
-
 /// S2-03 刀A(debug_info 侧表化): 任一"需要 debug_info 文本"的调试通道开启时,
 /// insert 会把 AnchorDebugInfo 写入 Graph2 侧表 (slot_token → info)。
 ///
-/// - remove/reuse/free trace 的 `should_log(match_substr)` 过滤依赖 debug 文本,
-///   且 reuse/free 场景 anchor 可能已被 drop 无法现算 — 这些通道开启时侧表必须有数据;
+/// - free trace 的 `should_log(match_substr)` 过滤依赖 debug 文本,
+///   且 free 场景 anchor 可能已被 drop 无法现算 — 该通道开启时侧表必须有数据;
 /// - debug_queue/parent_flow 仅 debug_assertions 下可开启;
 /// - 正常运行 (无任何 env) 时侧表恒空: 零分配、零查询、零写入。
 #[inline]
 fn debug_info_sidecar_wanted() -> bool {
-    remove_trace_cfg().enabled
-        || reuse_trace_cfg().enabled
-        || free_trace_cfg().enabled
-        || debug_queue_enabled()
-        || debug_parent_flow_enabled()
+    free_trace_cfg().enabled || debug_queue_enabled() || debug_parent_flow_enabled()
 }
 
 mod node_store {
@@ -557,43 +495,8 @@ mod node_store {
             // unsafe: graph 指针由 slotmap 生成，与当前节点同生灭。
             let graph: &super::Graph2 = unsafe { &*guard.ptrs.graph };
 
-            ////////////////////////////////////////////////////////////////////////////////
-            // NOTE:
-            // - 纯调试能力：定位"某个 token 在何处被 remove()（进入 free list）"。
-            // - 该日志发生在真正执行 remove 的位置，便于区分 free() 与 retry_pending_free。
-            //
-            // 用法（示例）：
-            // - ANCHORS_TRACE_REMOVE=1 ANCHORS_TRACE_REMOVE_TOKEN=1012 ANCHORS_TRACE_REMOVE_BACKTRACE=1
-            // - ANCHORS_TRACE_REMOVE=1 ANCHORS_TRACE_REMOVE_MATCH=node_builder.rs
-            ////////////////////////////////////////////////////////////////////////////////
-            {
-                let cfg = super::remove_trace_cfg();
-                if cfg.enabled {
-                    let token = guard.slot_token.get();
-                    let debug_info = guard.debug_info_text();
-                    if cfg.should_log(token, debug_info.as_str()) {
-                        ////////////////////////////////////////////////////////////////////////////////
-                        // NOTE:
-                        // - remove() 发生时，理论上 handle_count 应该已经归零（否则会导致"活句柄变 stale"）。
-                        // - 这里把关键状态一起打印出来，便于定位 invalid_token 的根因。
-                        ////////////////////////////////////////////////////////////////////////////////
-                        let handle_count = guard.ptrs.handle_count.get();
-                        let necessary_count = guard.necessary_count.get();
-                        let anchor_locked = guard.anchor_locked.get();
-                        let anchor_is_none = unsafe { (&*guard.anchor.get()).is_none() };
-                        eprintln!(
-                            "[anchors][remove] token={token} handle_count={handle_count} necessary_count={necessary_count} anchor_locked={anchor_locked} anchor_is_none={anchor_is_none} debug={debug_info}"
-                        );
-                        if cfg.backtrace {
-                            let bt = super::Backtrace::force_capture();
-                            eprintln!("[anchors][remove] backtrace:\n{bt}");
-                        }
-                    }
-                }
-            }
-
             graph.inc_free_attempt();
-            if guard.anchor_locked.get() {
+            if guard.recalcing.get() {
                 graph.inc_gc_skipped();
                 return false;
             }
@@ -744,11 +647,8 @@ mod node_store {
             guard.observed.set(false);
             guard.necessary_count.set(0);
             guard.ptrs.recalc_state.set(super::RecalcState::Needed);
-            guard.recalc_retry.set(0);
-            // 刀B: remove 进 free list 直接丢 Box (低频补偿数据不需要跨生命周期保留)
-            *guard.pending_dirty.borrow_mut() = None;
-            guard.pending_recalc.set(false);
-            guard.anchor_locked.set(false);
+            guard.recalcing.set(false);
+            guard.free_flags.set(0);
 
             // P2-M1: free list 头插, u32 idx 形态 (译码经 NodeStore 侧表)。
             let guard_idx = raw_guard.idx();
@@ -969,6 +869,9 @@ pub struct Graph2Guard<'gg> {
     graph: &'gg Graph2,
 }
 
+const FREE_FLAG_RETIRED: u8 = 1 << 0;
+const FREE_FLAG_PENDING_FREE: u8 = 1 << 1;
+
 pub struct Node {
     pub observed: Cell<bool>,
 
@@ -987,16 +890,6 @@ pub struct Node {
     pub(super) last_ready: Cell<Option<Generation>>,
     /// tracks the generation when this Node last polled as Updated
     pub(super) last_update: Cell<Option<Generation>>,
-    /// 记录因借用冲突导致的重算重试次数，避免无限排队。
-    pub recalc_retry: Cell<u8>,
-    /// 累积 deferred dirty 的子节点 token，借用冲突恢复后统一处理。
-    ///
-    /// S2-03 刀B: 惰性 Box 形态 — 该列表只在"父节点被锁定期间子节点 dirty"的
-    /// 低频补偿路径才有数据, 绝大多数节点终身为 None (16B vs 原 RefCell<Vec> 32B);
-    /// 首次 push 时才分配 (Option<Box<Vec>> 的 niche 使 None 零堆开销)。
-    pub pending_dirty: RefCell<Option<Box<Vec<NodeKey>>>>,
-    /// 锁期间被请求重算的标记，解锁时统一补偿入队，避免抢锁重入又不丢更新。
-    pub pending_recalc: Cell<bool>,
 
     /// Some() if this node is still active, None otherwise
     ///
@@ -1005,8 +898,10 @@ pub struct Node {
     /// - 改为保存 pool 分配的 raw block（作为 trait object 指针）；
     /// - reclaim 时由 Graph2 负责 drop_in_place + recycle（对齐 epoch 边界）。
     pub anchor: UnsafeCell<Option<NonNull<dyn GenericAnchor>>>,
-    /// 标记当前 anchor 是否正被 poll，避免重入。
-    pub anchor_locked: Cell<bool>,
+    /// 标记当前节点是否正处于 `recalculate` 调用栈内，用于 debug 重入断言与 GC 防护。
+    pub recalcing: Cell<bool>,
+    /// O(1) 队列成员标记位：`IN_RETIRED` / `IN_PENDING_FREE`（消除线性扫描去重）。
+    pub free_flags: Cell<u8>,
 
     pub ptrs: NodePtrs,
 }
@@ -1927,7 +1822,7 @@ impl<'gg> Graph2Guard<'gg> {
         let mut hist: HashMap<String, usize> = HashMap::default();
         self.graph.nodes.with(|ns| {
             ns.for_each_slot(|node: &Node| {
-                if unsafe { (*node.anchor.get()) }.is_none() {
+                if unsafe { *node.anchor.get() }.is_none() {
                     return;
                 }
                 let imp = unsafe { (*node.anchor.get()).unwrap().as_ref() };
@@ -1957,11 +1852,6 @@ impl<'gg> Graph2Guard<'gg> {
     #[inline]
     pub fn has_recalc_pending(&self) -> bool {
         self.graph.recalc_head.get() != NIL_IDX
-    }
-
-    #[inline]
-    pub fn has_pending_free(&self) -> bool {
-        !self.graph.pending_free.borrow().is_empty()
     }
 
     pub fn retry_pending_free(&self) {
@@ -2114,22 +2004,14 @@ impl<'gg> Graph2Guard<'gg> {
     /// 不变量: Pending 状态的节点必在 FIFO 链表中(append 与 pop 单点配对维护),
     /// 因此旧"丢队列防御"(recalc_min_height > node_bucket 强制重排)不再需要。
     pub fn queue_recalc(&self, node: NodeGuard<'gg>) {
+        debug_assert!(
+            !node.recalcing.get(),
+            "queue_recalc: reentrant enqueue while node is recalcing token={:?} debug={}",
+            node.key().raw_token(),
+            node.debug_info_text()
+        );
         if node.ptrs.recalc_state.get() == RecalcState::Pending {
             // already in recalc queue
-            return;
-        }
-        // 如果节点正在重算（anchor_locked=true），跳过此次入队，改为标记"需补偿"，由 AnchorLockGuard 在解锁时入队，避免 strict 下的重入同时不丢更新。
-        if node.anchor_locked.get() {
-            #[cfg(debug_assertions)]
-            if crate::singlethread::lock_trace_enabled() {
-                tracing::warn!(
-                    target: "anchors",
-                    "queue_recalc skip locked node token={:?} debug={}",
-                    node.key().raw_token(),
-                    node.debug_info_text()
-                );
-            }
-            node.pending_recalc.set(true);
             return;
         }
         if debug_queue_enabled() {
@@ -2137,23 +2019,6 @@ impl<'gg> Graph2Guard<'gg> {
                 "queue_recalc enqueue token={:?} debug={}",
                 node.key().raw_token(),
                 node.debug_info_text()
-            );
-        }
-        #[cfg(debug_assertions)]
-        if crate::singlethread::lock_trace_enabled() {
-            use std::backtrace::Backtrace;
-            let bt = Backtrace::force_capture();
-            tracing::warn!(
-                target: "anchors",
-                "queue_recalc: token={:?} locked={} debug={}",
-                node.key().raw_token(),
-                node.anchor_locked.get(),
-                node.debug_info_text()
-            );
-            println!(
-                "QUEUE_RECALC TRACE token={:?}\n{:?}",
-                node.key().raw_token(),
-                bt
             );
         }
         node.ptrs.recalc_state.set(RecalcState::Pending);
@@ -2172,18 +2037,6 @@ impl<'gg> Graph2Guard<'gg> {
             self.graph.recalc_head.set(node_idx);
         }
         self.graph.recalc_tail.set(node_idx);
-    }
-
-    /// 强制入队：无视 Pending/locked 状态，先摘旧队列再入队（主要用于解锁后补偿重算）。
-    pub fn queue_recalc_force(&self, node: NodeGuard<'gg>) {
-        // 若已挂在 Pending 队列，先摘除再重排。
-        if node.ptrs.recalc_state.get() == RecalcState::Pending {
-            dequeue_calc(self.graph, node);
-            node.ptrs.recalc_state.set(RecalcState::Ready);
-        }
-        // 解锁后走常规入队逻辑，避免重复维护 prev/next。
-        node.anchor_locked.set(false);
-        self.queue_recalc(node);
     }
 
     /// 读取已 Ready 节点的输出副本，不触发额外 request。
@@ -2423,10 +2276,13 @@ impl Graph2 {
     }
 
     fn enqueue_free_retry(&self, ptr: NodePtr) {
-        let mut pending = self.pending_free.borrow_mut();
-        if !pending.iter().any(|p| *p == ptr) {
-            pending.push(ptr);
+        let guard = unsafe { ptr.lookup_unchecked() };
+        let flags = guard.free_flags.get();
+        if (flags & FREE_FLAG_PENDING_FREE) != 0 {
+            return;
         }
+        guard.free_flags.set(flags | FREE_FLAG_PENDING_FREE);
+        self.pending_free.borrow_mut().push(ptr);
     }
 
     fn retry_pending_free(&self) {
@@ -2443,27 +2299,36 @@ impl Graph2 {
             return;
         }
 
+        let to_retry = std::mem::take(&mut *pending);
+        drop(pending);
+
         let mut still_pending = Vec::new();
-        for ptr in pending.drain(..) {
+        for ptr in to_retry {
             debug_assert_eq!(
                 self.epoch_depth.get(),
                 0,
                 "slotmap: retry_pending_free 不应在 epoch 内触发 remove"
             );
+            let guard = unsafe { ptr.lookup_unchecked() };
+            guard
+                .free_flags
+                .set(guard.free_flags.get() & !FREE_FLAG_PENDING_FREE);
             let freed = unsafe { self.nodes.remove(ptr) };
             if !freed {
-                // 入队处 enqueue_free_retry 已保证 pending_free 无重复, drain 出的序列天然唯一,
-                // 这里直接回填; debug_assert 锁死不变量, 防止未来新增未去重入队点后
-                // 重复失败项在队列里无限繁殖。
-                debug_assert!(
-                    !still_pending.contains(&ptr),
+                let flags = guard.free_flags.get();
+                debug_assert_eq!(
+                    flags & FREE_FLAG_PENDING_FREE,
+                    0,
                     "pending_free 回填出现重复 ptr: {:?}",
                     ptr
                 );
+                guard.free_flags.set(flags | FREE_FLAG_PENDING_FREE);
                 still_pending.push(ptr);
             }
         }
-        *pending = still_pending;
+        if !still_pending.is_empty() {
+            self.pending_free.borrow_mut().extend(still_pending);
+        }
     }
 
     ////////////////////////////////////////////////////////////////////////////////
@@ -2513,10 +2378,19 @@ impl Graph2 {
     }
 
     fn retire_free(&self, ptr: NodePtr) {
-        let mut retired = self.retired_free.borrow_mut();
-        if retired.iter().any(|p| *p == ptr) {
+        let guard = unsafe { ptr.lookup_unchecked() };
+        let flags = guard.free_flags.get();
+        debug_assert_eq!(
+            flags & FREE_FLAG_RETIRED,
+            0,
+            "retire_free: 节点重复进入 retired_free, token={:?}",
+            guard.slot_token.get()
+        );
+        if (flags & FREE_FLAG_RETIRED) != 0 {
             return;
         }
+        guard.free_flags.set(flags | FREE_FLAG_RETIRED);
+        let mut retired = self.retired_free.borrow_mut();
         retired.push(ptr);
 
         if Self::epoch_trace_enabled() {
@@ -2556,6 +2430,10 @@ impl Graph2 {
                 0,
                 "slotmap: flush_retired 不应在 epoch 内触发 remove"
             );
+            let guard = unsafe { ptr.lookup_unchecked() };
+            guard
+                .free_flags
+                .set(guard.free_flags.get() & !FREE_FLAG_RETIRED);
 
             let freed = unsafe { self.nodes.remove(ptr) };
             if !freed {
@@ -2567,8 +2445,7 @@ impl Graph2 {
         self.retry_pending_free();
     }
 
-    /// `max_height` 为历史参数(分桶时代), M2a 拆桶后已不使用, 保留只为少动调用点, M4 清理。
-    pub fn new(_max_height: usize) -> Self {
+    pub fn new() -> Self {
         Self {
             nodes: ag::NodeStore::new(),
             anchor_pool: AnchorMemPool::new(),
@@ -2726,52 +2603,8 @@ impl Graph2 {
                     .slot_gen
                     .set(guard.ptrs.slot_gen.get().wrapping_add(1));
                 guard.observed.set(false);
-                    guard.necessary_count.set(0);
-                ////////////////////////////////////////////////////////////////////////////////
-                // NOTE:
-                // - 纯调试能力：定位"哪个旧 token 被复用成新 token"，用于追踪失效 token 的来源。
-                // - 触发点：Graph2::insert 复用 free list 槽位时。
-                //
-                // 用法（示例）：
-                // - ANCHORS_TRACE_REUSE=1 ANCHORS_TRACE_REUSE_TOKEN=1012 ANCHORS_TRACE_REUSE_BACKTRACE=1
-                // - ANCHORS_TRACE_REUSE=1 ANCHORS_TRACE_REUSE_MATCH=node_builder.rs
-                ////////////////////////////////////////////////////////////////////////////////
-                {
-                    let cfg = reuse_trace_cfg();
-                    if cfg.enabled {
-                        let old_token = guard.slot_token.get();
-                        // 刀A: 旧 anchor 已 drop, 这里从侧表取旧身份 (trace 模式外为 "<freed>")
-                        let old_debug = guard.debug_info_text();
-                        if cfg.should_log(old_token, old_debug.as_str()) {
-                            let new_token = self.next_slot_token();
-                            let new_debug = debug_info._to_string();
-                            ////////////////////////////////////////////////////////////////////////////////
-                            // NOTE:
-                            // - 复用时补充"旧槽位状态"用于定位 invalid_token：
-                            //   - old_handle_count：理论上应为 0（已进入 free list）。
-                            //   - old_necessary_count：理论上应为 0（已无必要父链）。
-                            //   - old_anchor_none：理论上应为 true（anchor 已被 remove）。
-                            //
-                            // 若这些值不满足预期，说明存在"仍被引用但被回收/复用"的生命周期错误。
-                            ////////////////////////////////////////////////////////////////////////////////
-                            let old_handle_count = guard.ptrs.handle_count.get();
-                            let old_necessary_count = guard.necessary_count.get();
-                            let old_anchor_none = unsafe { (&*guard.anchor.get()).is_none() };
-                            eprintln!(
-                                "[anchors][reuse] old_token={old_token} old_handle_count={old_handle_count} old_necessary_count={old_necessary_count} old_anchor_none={old_anchor_none} new_token={new_token} old_debug={old_debug} new_debug={new_debug}",
-                            );
-                            if cfg.backtrace {
-                                let bt = Backtrace::force_capture();
-                                eprintln!("[anchors][reuse] backtrace:\n{bt}");
-                            }
-                            guard.slot_token.set(new_token);
-                        } else {
-                            guard.slot_token.set(self.next_slot_token());
-                        }
-                    } else {
-                        guard.slot_token.set(self.next_slot_token());
-                    }
-                }
+                guard.necessary_count.set(0);
+                guard.slot_token.set(self.next_slot_token());
                 guard.ptrs.clean_parent0.set(ParentLink::NONE);
                 guard.ptrs.clean_parent1.set(ParentLink::NONE);
                 ////////////////////////////////////////////////////////////////////////////////
@@ -2830,25 +2663,11 @@ impl Graph2 {
                 guard.ptrs.next.set(NIL_IDX);
                 guard.last_ready.set(None);
                 guard.last_update.set(None);
-                guard.recalc_retry.set(0);
-                {
-                    const MAX_KEEP_CAPACITY: usize = 64;
-                    let mut pending = guard.pending_dirty.borrow_mut();
-                    // 刀B: 超容量丢整个 Box; 否则保留 Box 清空 Vec (复用容量)
-                    if pending
-                        .as_deref()
-                        .is_some_and(|v| v.capacity() > MAX_KEEP_CAPACITY)
-                    {
-                        *pending = None;
-                    } else if let Some(pending) = pending.as_deref_mut() {
-                        pending.clear();
-                    }
-                }
-                guard.pending_recalc.set(false);
                 unsafe {
                     *guard.anchor.get() = Some(anchor);
                 }
-                guard.anchor_locked.set(false);
+                guard.recalcing.set(false);
+                guard.free_flags.set(0);
                 guard
             } else {
                 let node = Node {
@@ -2873,11 +2692,9 @@ impl Graph2 {
                     },
                     last_ready: Cell::new(None),
                     last_update: Cell::new(None),
-                    recalc_retry: Cell::new(0),
-                    pending_dirty: RefCell::new(None),
-                    pending_recalc: Cell::new(false),
                     anchor: UnsafeCell::new(Some(anchor)),
-                    anchor_locked: Cell::new(false),
+                    recalcing: Cell::new(false),
+                    free_flags: Cell::new(0),
                 };
                 NodeGuard(nodes.insert(node))
             };
@@ -2903,34 +2720,6 @@ impl Drop for Graph2 {
     fn drop(&mut self) {
         self.still_alive.set(false);
     }
-}
-
-/// 将节点状态强制置为 Ready（不改动队列指针），用于锁释放后无条件重新入队。
-#[allow(dead_code)]
-pub fn set_recalc_ready(node: NodeGuard<'_>) {
-    node.ptrs.recalc_state.set(RecalcState::Ready);
-}
-
-fn dequeue_calc(graph: &Graph2, node: NodeGuard<'_>) {
-    if node.ptrs.recalc_state.get() != RecalcState::Pending {
-        return;
-    }
-    if dequeue_calc_by_ptr(graph, node.make_ptr()) {
-        return;
-    }
-
-    // 若队列中已找不到该节点，重置状态后返回，避免 panic 连环崩溃。
-    if cfg!(debug_assertions) {
-        tracing::warn!(
-            target: "anchors",
-            "dequeue_calc: pending 节点在队列中缺失，直接跳过 token={:?} debug={}",
-            node.key().raw_token(),
-            node.debug_info_text()
-        );
-    }
-    node.ptrs.recalc_state.set(RecalcState::Ready);
-    node.ptrs.prev.set(NIL_IDX);
-    node.ptrs.next.set(NIL_IDX);
 }
 
 fn dequeue_calc_by_ptr(graph: &Graph2, target_ptr: NodePtr) -> bool {
@@ -3068,8 +2857,8 @@ mod test {
         let size = std::mem::size_of::<Node>();
         eprintln!("size_of::<Node>() = {size}");
         assert!(
-            size <= 184,
-            "Node 尺寸超预算: {size}B (P2-M2 后实测 184B, 若有意扩字段请同步上调并记录)"
+            size <= 168,
+            "Node 尺寸超预算: {size}B (Batch 1 E 清理锁补偿后应 <= 168B)"
         );
     }
 
@@ -3136,7 +2925,7 @@ mod test {
     /// 方案 A M2a: FIFO 语义版(原高度分桶序断言已随数值化调度一并退役)。
     /// 覆盖: 入队顺序=弹出顺序、Pending 防重复入队、队尾追加。
     fn test_recalc_fifo_order() {
-        let graph = Graph2::new(10);
+        let graph = Graph2::new();
         graph.with(|guard| {
             let a = guard.insert_testing_guard();
             let b = guard.insert_testing_guard();
@@ -3174,7 +2963,7 @@ mod test {
     #[test]
     fn test_free_list() {
         use crate::expert::AnchorHandle;
-        let graph = Graph2::new(10);
+        let graph = Graph2::new();
         let a = graph.insert_testing();
         let b = graph.insert_testing();
         let c = graph.insert_testing();
@@ -3223,7 +3012,7 @@ mod test {
         ////////////////////////////////////////////////////////////////////////////////
         use crate::expert::AnchorHandle;
 
-        let graph = Graph2::new(10);
+        let graph = Graph2::new();
         let child_handle = graph.insert_testing();
         let parent_handle = graph.insert_testing();
 
@@ -3269,7 +3058,7 @@ mod test {
     /// parents 只剩 inline 2 + 复用槽 1 = 3。
     fn p2m2_grow_preserves_entries_tail_case() {
         use crate::expert::AnchorHandle as _;
-        let graph = Graph2::new(10);
+        let graph = Graph2::new();
         let child_handle = graph.insert_testing();
         // parent handle 全部保活到断言之后 (drop 会触发 free 解绑)。
         let parent_handles: Vec<_> = (0..7).map(|_| graph.insert_testing()).collect();
@@ -3296,7 +3085,7 @@ mod test {
     /// [A,D,C] 形态的错误序, 此测试同时防回潮)。
     fn p2m2_remove_clean_parent_ptr_compacts_in_order() {
         use crate::expert::AnchorHandle as _;
-        let graph = Graph2::new(10);
+        let graph = Graph2::new();
         let child_handle = graph.insert_testing();
         let parent_handles: Vec<_> = (0..7).map(|_| graph.insert_testing()).collect();
 
@@ -3332,7 +3121,7 @@ mod test {
     /// (第 5 条触发 children grow), drain 出的集合完整且必要计数对齐。
     fn p2m2_children_grow_preserves_entries() {
         use crate::expert::AnchorHandle as _;
-        let graph = Graph2::new(10);
+        let graph = Graph2::new();
         let parent_handle = graph.insert_testing();
         let child_handles: Vec<_> = (0..7).map(|_| graph.insert_testing()).collect();
 
@@ -3363,7 +3152,7 @@ mod test {
     /// 另一半断言: drain (epoch bump) 后逐个 re-add 全部 parent, 视图应全部恢复。
     fn p2m2_readd_existing_at_full_capacity() {
         use crate::expert::AnchorHandle as _;
-        let graph = Graph2::new(10);
+        let graph = Graph2::new();
         let child_handle = graph.insert_testing();
         let parent_handles: Vec<_> = (0..6).map(|_| graph.insert_testing()).collect();
 
@@ -3409,7 +3198,7 @@ mod test {
     /// compact, 活边必须原样可达。
     fn p2m2_compact_preserves_live_entries() {
         use crate::expert::AnchorHandle as _;
-        let graph = Graph2::new(10);
+        let graph = Graph2::new();
         let child_handle = graph.insert_testing();
         let keep_handles: Vec<_> = (0..5).map(|_| graph.insert_testing()).collect();
         // churn 源: 反复建删的边 (制造 grow/搬迁废弃)。

@@ -14,11 +14,10 @@ repository = "https://github.com/lord/anchors"
 
 [features]
 # default = ["generic_size_voa"]
-default = ["generic_size_voa", "lock_strict"]
+default = ["generic_size_voa"]
 # pool = ["im-rc/pool"]
 pool = []
 generic_size_voa = ["emg_common"]
-lock_strict = []
 
 
 [dependencies]
@@ -59,15 +58,15 @@ name = "stabilize_linear_nodes_simple"
 harness = false
 
 [[bench]]
-name = "lock_strict_overhead"
-harness = false
-
-[[bench]]
 name = "slotmap_feature_overhead"
 harness = false
 
 [[bench]]
 name = "pending_queue_feature_overhead"
+harness = false
+
+[[bench]]
+name = "epoch_delete_50k"
 harness = false
 
 # [profile.release]

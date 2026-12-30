@@ -385,9 +385,6 @@ where
             .as_ref()
             .expect("then_clone1: f_anchor must exist");
         let out_poll = ctx.request(out_anchor, true);
-        if out_poll.is_waiting() {
-            return Poll::Pending;
-        }
         match out_poll {
             Poll::PendingInvalidToken => {
                 self.degraded_on_invalid = true;
@@ -485,12 +482,19 @@ where
 
             self.output_stale = false;
             let new_anchor = (self.f)(ctx.get(&self.anchor));
-            switched_output_anchor = match self.f_anchor.as_ref() {
-                Some(old_anchor) => old_anchor != &new_anchor,
-                None => true,
-            };
-            if let Some(old) = self.f_anchor.replace(new_anchor) {
-                ctx.unrequest(&old);
+            match self.f_anchor.as_ref() {
+                Some(old_anchor) if old_anchor != &new_anchor => {
+                    ctx.unrequest(old_anchor);
+                    self.f_anchor = Some(new_anchor);
+                    switched_output_anchor = true;
+                }
+                None => {
+                    self.f_anchor = Some(new_anchor);
+                    switched_output_anchor = true;
+                }
+                _ => {
+                    // 相同输出 Anchor，复用即可，不应 unrequest。
+                }
             }
             self.cached_input = Some(cur);
         }
@@ -589,12 +593,19 @@ macro_rules! impl_tuple_then_dedupe {
 
                     self.output_stale = false;
                     let new_anchor = (self.f)($(ctx.get(&self.anchors.$num)),+);
-                    switched_output_anchor = match self.f_anchor.as_ref() {
-                        Some(old_anchor) => old_anchor != &new_anchor,
-                        None => true,
-                    };
-                    if let Some(old) = self.f_anchor.replace(new_anchor) {
-                        ctx.unrequest(&old);
+                    match self.f_anchor.as_ref() {
+                        Some(old_anchor) if old_anchor != &new_anchor => {
+                            ctx.unrequest(old_anchor);
+                            self.f_anchor = Some(new_anchor);
+                            switched_output_anchor = true;
+                        }
+                        None => {
+                            self.f_anchor = Some(new_anchor);
+                            switched_output_anchor = true;
+                        }
+                        _ => {
+                            // 相同输出 Anchor，复用即可，不应 unrequest。
+                        }
                     }
                     self.cached_inputs = Some(Box::new(current_inputs));
                 }
@@ -1448,6 +1459,109 @@ mod tests {
 
         let then_after = engine.get(&then_anchor);
         assert_eq!(then_after, 222);
+    }
+
+    #[test]
+    fn then_dedupe_returns_pending_invalid_token_on_output_anchor() {
+        use std::cell::Cell;
+        use std::collections::HashMap;
+        use std::panic::Location;
+
+        use crate::expert::{
+            Anchor, AnchorHandle, AnchorInner, DirtyHandle, Engine as EngineTrait, Poll,
+            UpdateContext,
+        };
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+        struct T(u64);
+        #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+        struct H(T);
+        impl AnchorHandle for H {
+            type Token = T;
+            fn token(&self) -> Self::Token {
+                self.0
+            }
+        }
+        #[derive(Clone)]
+        struct DH;
+        impl DirtyHandle for DH {
+            fn mark_dirty(&self) {}
+        }
+        struct E;
+        impl EngineTrait for E {
+            type AnchorHandle = H;
+            type DirtyHandle = DH;
+            fn mount<I: AnchorInner<Self> + 'static>(_inner: I) -> Anchor<I::Output, Self> {
+                unreachable!()
+            }
+        }
+        struct Ctx {
+            polls: HashMap<T, Poll>,
+            input_val: u32,
+            unrequested: Cell<usize>,
+        }
+        impl UpdateContext for Ctx {
+            type Engine = E;
+            fn get<'out, 'slf, O: 'static>(&'slf self, _anchor: &Anchor<O, Self::Engine>) -> &'out O
+            where
+                'slf: 'out,
+            {
+                let val_ref: &u32 = &self.input_val;
+                unsafe { &*(val_ref as *const u32 as *const O) }
+            }
+            fn request<O: 'static>(
+                &mut self,
+                anchor: &Anchor<O, Self::Engine>,
+                _necessary: bool,
+            ) -> Poll {
+                match self.polls.get(&anchor.token()) {
+                    Some(Poll::Updated) => Poll::Updated,
+                    Some(Poll::Unchanged) => Poll::Unchanged,
+                    Some(Poll::Pending) => Poll::Pending,
+                    Some(Poll::PendingInvalidToken) => Poll::PendingInvalidToken,
+                    None => Poll::Unchanged,
+                }
+            }
+            fn unrequest<O: 'static>(&mut self, _anchor: &Anchor<O, Self::Engine>) {
+                self.unrequested.set(self.unrequested.get() + 1);
+            }
+            fn dirty_handle(&mut self) -> <Self::Engine as EngineTrait>::DirtyHandle {
+                DH
+            }
+        }
+
+        let input: Anchor<u32, E> = Anchor::new_from_expert(H(T(1)));
+        let out_a: Anchor<u32, E> = Anchor::new_from_expert(H(T(10)));
+        let out_b: Anchor<u32, E> = Anchor::new_from_expert(H(T(20)));
+
+        let mut dedupe1 = super::ThenDedupe1 {
+            f: {
+                let out_a = out_a.clone();
+                let out_b = out_b.clone();
+                move |v: &u32| if *v < 10 { out_a.clone() } else { out_b.clone() }
+            },
+            f_anchor: Some(out_a.clone()),
+            cached_input: Some(1u32),
+            output_stale: true,
+            anchor: input.clone(),
+            location: Location::caller(),
+        };
+
+        let mut ctx = Ctx {
+            polls: HashMap::from([(T(1), Poll::Updated), (T(10), Poll::PendingInvalidToken)]),
+            input_val: 2,
+            unrequested: Cell::new(0),
+        };
+        // Same output anchor (T(10)) returns PendingInvalidToken -> must propagate PendingInvalidToken without unrequest.
+        assert_eq!(dedupe1.poll_updated(&mut ctx), Poll::PendingInvalidToken);
+        assert_eq!(ctx.unrequested.get(), 0);
+
+        // Now switch to out_b (T(20)) which also returns PendingInvalidToken -> unrequests T(10) and returns PendingInvalidToken.
+        ctx.input_val = 10;
+        ctx.polls.insert(T(20), Poll::PendingInvalidToken);
+        dedupe1.dirty(&T(1));
+        assert_eq!(dedupe1.poll_updated(&mut ctx), Poll::PendingInvalidToken);
+        assert_eq!(ctx.unrequested.get(), 1);
     }
 }
 

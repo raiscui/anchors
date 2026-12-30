@@ -5,7 +5,20 @@ use super::{
     bind_or_verify_dirty_handle,
 };
 use std::{any::Any, cell::RefCell, fmt::Debug};
-use std::{fmt::Display, rc::Rc};
+use std::{fmt::Display, rc::Rc, sync::OnceLock};
+
+#[inline]
+fn debug_var_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| emg_debug_env::bool_lenient("ANCHORS_DEBUG_VAR"))
+}
+
+#[cfg(debug_assertions)]
+#[inline]
+fn debug_scene_ctx_ptr_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| emg_debug_env::bool_lenient("EMG_DEBUG_SCENE_CTX_PTR"))
+}
 
 /// An Anchor type for values that are mutated by calling a setter function from outside of the Anchors recomputation graph.
 struct VarAnchor<T, E: Engine> {
@@ -282,7 +295,7 @@ impl<T: 'static, E: Engine> Var<T, E> {
             } else {
                 inner.pending_dirty = true;
                 #[cfg(debug_assertions)]
-                if emg_debug_env::bool_lenient("EMG_DEBUG_SCENE_CTX_PTR") {
+                if debug_scene_ctx_ptr_enabled() {
                     let thread_id = std::thread::current().id();
                     let engine_inited = <E as Engine>::is_engine_initialized();
                     eprintln!(
@@ -359,7 +372,7 @@ impl<E: Engine, T: 'static> AnchorInner<E> for VarAnchor<T, E> {
             inner.value_changed = false;
             if !Rc::ptr_eq(&self.val, &inner.val) {
                 self.val = Rc::clone(&inner.val);
-                if emg_debug_env::bool_lenient("ANCHORS_DEBUG_VAR") {
+                if debug_var_enabled() {
                     println!("VAR 更新 type={}", std::any::type_name::<T>());
                 }
                 Poll::Updated

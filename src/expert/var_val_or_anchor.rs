@@ -15,11 +15,24 @@ use super::{
 
 use std::{cell::RefCell, fmt::Debug};
 use std::{fmt::Display, rc::Rc};
+#[cfg(debug_assertions)]
+use std::sync::OnceLock;
+
+#[cfg(debug_assertions)]
+#[inline]
+fn debug_scene_ctx_ptr_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| emg_debug_env::bool_lenient("EMG_DEBUG_SCENE_CTX_PTR"))
+}
 
 /// An Anchor type for values that are mutated by calling a setter function from outside of the Anchors recomputation graph.
 struct VarEitherAnchor<T, E: Engine> {
     inner: Rc<RefCell<VarEAShared<T, E>>>,
     val: Rc<ValOrAnchor<T, E>>,
+    /// 记录当前已向引擎 `ctx.request(..., true)` 过的子 Anchor：
+    /// - 仅在 `ctx.request` / `ctx.unrequest` 实际发生时同步维护；
+    /// - 即使在 `Pending` 或重入 `set()` 打断 `self.val` 提交时，下一次 poll 仍能准确 `unrequest`。
+    active_requested_anchor: Option<Anchor<T, E>>,
 }
 
 #[derive(Clone)]
@@ -84,6 +97,7 @@ impl<T: 'static, E: Engine> VarVOA<T, E> {
         let anchor = E::mount(VarEitherAnchor {
             inner: self.inner.clone(),
             val,
+            active_requested_anchor: None,
         });
         if let Some(handle) = <E as Engine>::fallback_dirty_handle(anchor.token()) {
             let mut inner_mut = self.inner.borrow_mut();
@@ -594,7 +608,7 @@ impl<T: 'static, E: Engine> VarVOA<T, E> {
             } else {
                 inner.pending_dirty = true;
                 #[cfg(debug_assertions)]
-                if emg_debug_env::bool_lenient("EMG_DEBUG_SCENE_CTX_PTR") {
+                if debug_scene_ctx_ptr_enabled() {
                     let thread_id = std::thread::current().id();
                     let engine_inited = <E as Engine>::is_engine_initialized();
                     eprintln!(
@@ -688,74 +702,101 @@ impl<E: Engine, T: 'static> AnchorInner<E> for VarEitherAnchor<T, E> {
                 }
                 inner.pending_dirty = false;
             }
+            let target_val = Rc::clone(&inner.val);
+            // B8: 在调用 ctx.request/unrequest 前释放 inner 借用，避免回调或
+            // update_necessary_children -> dirty 重入访问 VarVOA 触发 BorrowMutError。
+            drop(inner);
+
             debug!("a0");
+            let prev_req = self.active_requested_anchor.take();
             let mut force_unchanged_no_clone = false;
-            let poll = match (&*self.val, &*inner.val) {
-                (ValOrAnchor::Val(_old), ValOrAnchor::Val(_new_v)) => {
-                    debug!("a1");
-                    if Rc::ptr_eq(&self.val, &inner.val) {
+            let mut rollback_to_old = false;
+            let poll = match &*target_val {
+                ValOrAnchor::Val(_) => {
+                    debug!("a1/a3");
+                    if let Some(old_a) = prev_req {
+                        ctx.unrequest(&old_a);
+                    }
+                    if Rc::ptr_eq(&self.val, &target_val) {
                         force_unchanged_no_clone = true;
                         Poll::Unchanged
                     } else {
                         Poll::Updated
                     }
                 }
-                (ValOrAnchor::Val(_), ValOrAnchor::Anchor(new_a)) => {
-                    debug!("a2");
+                ValOrAnchor::Anchor(new_a) => {
+                    debug!("a2/a4");
+                    if let Some(old_a) = prev_req {
+                        if &old_a != new_a {
+                            ctx.unrequest(&old_a);
+                        }
+                    }
+                    self.active_requested_anchor = Some(new_a.clone());
                     match ctx.request(new_a, true) {
                         Poll::PendingInvalidToken => {
-                            ////////////////////////////////////////////////////////////////////////////////
-                            // `PendingInvalidToken` 不会变 Ready：
-                            // - 这代表“新赋值进来的 Anchor 已经失效/不属于当前引擎”。
-                            // - 若继续返回 Pending，会导致 stabilize 自旋或刷屏。
-                            // - 这里选择回退到旧值（self.val），并返回 Unchanged。
-                            ////////////////////////////////////////////////////////////////////////////////
-                            inner.val = Rc::clone(&self.val);
-                            force_unchanged_no_clone = true;
+                            self.active_requested_anchor = None;
+                            match &*self.val {
+                                ValOrAnchor::Anchor(old_anchor) if old_anchor == new_a => {
+                                    ////////////////////////////////////////////////////////////////////////////////
+                                    // 当前生效 Anchor 自身已失效：无可回退值，直接向上传递 PendingInvalidToken。
+                                    ////////////////////////////////////////////////////////////////////////////////
+                                    Poll::PendingInvalidToken
+                                }
+                                ValOrAnchor::Anchor(old_anchor) => {
+                                    ////////////////////////////////////////////////////////////////////////////////
+                                    // 新 Anchor 已失效：回退到旧 Anchor，并恢复依赖边。
+                                    ////////////////////////////////////////////////////////////////////////////////
+                                    rollback_to_old = true;
+                                    self.active_requested_anchor = Some(old_anchor.clone());
+                                    match ctx.request(old_anchor, true) {
+                                        Poll::PendingInvalidToken => {
+                                            self.active_requested_anchor = None;
+                                            Poll::PendingInvalidToken
+                                        }
+                                        Poll::Unchanged => {
+                                            force_unchanged_no_clone = true;
+                                            Poll::Unchanged
+                                        }
+                                        up_or_pending => up_or_pending,
+                                    }
+                                }
+                                ValOrAnchor::Val(_) => {
+                                    ////////////////////////////////////////////////////////////////////////////////
+                                    // `PendingInvalidToken` 不会变 Ready：
+                                    // - 这代表“新赋值进来的 Anchor 已经失效/不属于当前引擎”。
+                                    // - 若继续返回 Pending，会导致 stabilize 自旋或刷屏。
+                                    // - 这里选择回退到旧值（self.val），并返回 Unchanged。
+                                    ////////////////////////////////////////////////////////////////////////////////
+                                    rollback_to_old = true;
+                                    force_unchanged_no_clone = true;
+                                    Poll::Unchanged
+                                }
+                            }
+                        }
+                        Poll::Unchanged => {
+                            if matches!(&*self.val, ValOrAnchor::Anchor(old) if old == new_a) {
+                                force_unchanged_no_clone = true;
+                            }
                             Poll::Unchanged
                         }
                         other => other,
                     }
                 }
-                (ValOrAnchor::Anchor(outdated_anchor), ValOrAnchor::Val(_v)) => {
-                    debug!("a3");
-
-                    ctx.unrequest(outdated_anchor);
-                    Poll::Updated
-                }
-                (ValOrAnchor::Anchor(outdated_anchor), ValOrAnchor::Anchor(new_a)) => {
-                    debug!("a4");
-
-                    if outdated_anchor != new_a {
-                        ctx.unrequest(outdated_anchor);
-                        match ctx.request(new_a, true) {
-                            Poll::PendingInvalidToken => {
-                                ////////////////////////////////////////////////////////////////////////////////
-                                // 新 Anchor 已失效：回退到旧 Anchor，并恢复依赖边。
-                                ////////////////////////////////////////////////////////////////////////////////
-                                inner.val = Rc::clone(&self.val);
-                                match ctx.request(outdated_anchor, true) {
-                                    Poll::Unchanged => {
-                                        force_unchanged_no_clone = true;
-                                        Poll::Unchanged
-                                    }
-                                    up_or_pending => up_or_pending,
-                                }
-                            }
-                            other => other,
-                        }
-                    } else {
-                        //same
-                        match ctx.request(new_a, true) {
-                            Poll::Unchanged => {
-                                force_unchanged_no_clone = true;
-                                Poll::Unchanged
-                            }
-                            up_or_pending => up_or_pending,
-                        }
-                    }
-                }
             };
+
+            {
+                let mut inner = self.inner.borrow_mut();
+                let no_concurrent_set = Rc::ptr_eq(&inner.val, &target_val);
+                if rollback_to_old && no_concurrent_set {
+                    inner.val = Rc::clone(&self.val);
+                }
+                // 仅在期间未发生新的并发 set() 且未处于 Pending/PendingInvalidToken 时清理 output_stale，
+                // 否则保留 stale 以便下一轮消费新值或重新尝试。
+                if no_concurrent_set && !poll.is_waiting() && !poll.is_invalid_token() {
+                    inner.output_stale = false;
+                }
+            }
+
             if poll.is_waiting() {
                 debug!("a pending");
                 return Poll::Pending;
@@ -764,7 +805,6 @@ impl<E: Engine, T: 'static> AnchorInner<E> for VarEitherAnchor<T, E> {
                 debug!("a invalid token pending");
                 return Poll::PendingInvalidToken;
             }
-            inner.output_stale = false;
 
             if force_unchanged_no_clone {
                 Poll::Unchanged
@@ -773,16 +813,37 @@ impl<E: Engine, T: 'static> AnchorInner<E> for VarEitherAnchor<T, E> {
                 // NOTE 如果反馈 new anchor unchanged 状态, 下层会不更新 此 VarEitherAnchor 的历史值
                 debug!("a up-- val set up");
 
-                self.val = Rc::clone(&inner.val);
+                if !rollback_to_old {
+                    self.val = target_val;
+                }
 
                 Poll::Updated
             }
         } else {
             debug!("in update - unchanged");
+            let val = Rc::clone(&inner.val);
+            drop(inner);
 
-            match &*inner.val {
-                ValOrAnchor::Val(_) => Poll::Unchanged,
-                ValOrAnchor::Anchor(an) => ctx.request(an, true),
+            match &*val {
+                ValOrAnchor::Val(_) => {
+                    if let Some(old_a) = self.active_requested_anchor.take() {
+                        ctx.unrequest(&old_a);
+                    }
+                    Poll::Unchanged
+                }
+                ValOrAnchor::Anchor(an) => {
+                    if let Some(old_a) = self.active_requested_anchor.take() {
+                        if &old_a != an {
+                            ctx.unrequest(&old_a);
+                        }
+                    }
+                    self.active_requested_anchor = Some(an.clone());
+                    let poll = ctx.request(an, true);
+                    if poll.is_invalid_token() {
+                        self.active_requested_anchor = None;
+                    }
+                    poll
+                }
             }
         }
     }
@@ -1210,6 +1271,7 @@ mod tests {
         let mut inner_anchor = super::VarEitherAnchor::<u32, PendingEngine> {
             inner: inner.clone(),
             val: Rc::new(ValOrAnchor::Val(1u32)),
+            active_requested_anchor: None,
         };
         let marks = Rc::new(Cell::new(0));
         let mut ctx = PendingCtx {
@@ -1337,6 +1399,7 @@ mod tests {
         let mut inner = super::VarEitherAnchor::<u32, DummyEngine> {
             inner: shared.clone(),
             val: old_rc,
+            active_requested_anchor: None,
         };
 
         let mut ctx = DummyCtx::new();
@@ -1348,7 +1411,11 @@ mod tests {
             );
         assert_eq!(poll, Poll::Unchanged);
 
-        // 必须回退为旧值（Val），避免后续继续 request 死 token。
+        // 必须回退为旧值（Val），并清理 output_stale，避免后续继续 request 死 token 或重复重算。
+        assert!(
+            !shared.borrow().output_stale,
+            "PendingInvalidToken 回退后 output_stale 应清理为 false"
+        );
         match &*shared.borrow().val {
             ValOrAnchor::Val(v) => assert_eq!(*v, 10u32),
             ValOrAnchor::Anchor(_) => panic!("预期回退为 Val，但仍然是 Anchor"),
@@ -1465,6 +1532,7 @@ mod tests {
         let mut inner = super::VarEitherAnchor::<u32, DummyEngine> {
             inner: shared,
             val: bad_rc,
+            active_requested_anchor: None,
         };
 
         let mut ctx = DummyCtx::new();
@@ -1475,5 +1543,361 @@ mod tests {
                 &mut inner, &mut ctx,
             );
         assert_eq!(poll, Poll::PendingInvalidToken);
+    }
+
+    #[test]
+    fn b8_var_either_poll_updated_allows_reentrant_access_during_request_and_unrequest() {
+        use std::cell::{Cell, RefCell};
+        use std::rc::Rc;
+
+        use crate::expert::{
+            Anchor, AnchorHandle, AnchorInner, DirtyHandle, Engine as EngineTrait, Poll,
+            UpdateContext,
+        };
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+        struct ReentToken(u64);
+
+        #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+        struct ReentAnchorHandle {
+            token: ReentToken,
+        }
+
+        impl AnchorHandle for ReentAnchorHandle {
+            type Token = ReentToken;
+            fn token(&self) -> Self::Token {
+                self.token
+            }
+        }
+
+        #[derive(Clone)]
+        struct ReentDirtyHandle(Rc<Cell<usize>>);
+
+        impl DirtyHandle for ReentDirtyHandle {
+            fn mark_dirty(&self) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+
+        struct ReentEngine;
+
+        impl EngineTrait for ReentEngine {
+            type AnchorHandle = ReentAnchorHandle;
+            type DirtyHandle = ReentDirtyHandle;
+
+            fn mount<I: AnchorInner<Self> + 'static>(_inner: I) -> Anchor<I::Output, Self> {
+                unreachable!("direct VarEitherAnchor construction")
+            }
+        }
+
+        struct ReentCtx {
+            var_voa: VarVOA<u32, ReentEngine>,
+            dirty_count: Rc<Cell<usize>>,
+            set_on_request: Option<u32>,
+            set_on_unrequest: Option<u32>,
+            observed_get_in_request: Cell<Option<u32>>,
+            observed_get_in_unrequest: Cell<Option<u32>>,
+        }
+
+        impl UpdateContext for ReentCtx {
+            type Engine = ReentEngine;
+
+            fn get<'out, 'slf, O: 'static>(&'slf self, _anchor: &Anchor<O, Self::Engine>) -> &'out O
+            where
+                'slf: 'out,
+            {
+                panic!("unexpected get()")
+            }
+
+            fn request<O: 'static>(
+                &mut self,
+                _anchor: &Anchor<O, Self::Engine>,
+                _necessary: bool,
+            ) -> Poll {
+                if let ValOrAnchor::Val(v) = *self.var_voa.get() {
+                    self.observed_get_in_request.set(Some(v));
+                }
+                if let Some(next) = self.set_on_request.take() {
+                    self.var_voa.set(next);
+                }
+                Poll::Unchanged
+            }
+
+            fn unrequest<O: 'static>(&mut self, _anchor: &Anchor<O, Self::Engine>) {
+                if let ValOrAnchor::Val(v) = *self.var_voa.get() {
+                    self.observed_get_in_unrequest.set(Some(v));
+                }
+                if let Some(next) = self.set_on_unrequest.take() {
+                    self.var_voa.set(next);
+                }
+            }
+
+            fn dirty_handle(&mut self) -> <Self::Engine as EngineTrait>::DirtyHandle {
+                ReentDirtyHandle(self.dirty_count.clone())
+            }
+        }
+
+        let old_anchor: Anchor<u32, ReentEngine> = Anchor::new_from_expert(ReentAnchorHandle {
+            token: ReentToken(1),
+        });
+        let new_anchor: Anchor<u32, ReentEngine> = Anchor::new_from_expert(ReentAnchorHandle {
+            token: ReentToken(2),
+        });
+
+        let shared = Rc::new(RefCell::new(super::VarEAShared::<u32, ReentEngine> {
+            dirty_handle: None,
+            dirty_handle_owner_id: None,
+            val: Rc::new(ValOrAnchor::Anchor(new_anchor)),
+            output_stale: true,
+            pending_dirty: false,
+        }));
+        let var_voa = VarVOA::<u32, ReentEngine> {
+            inner: shared.clone(),
+            anchor: Rc::new(RefCell::new(Some(Anchor::new_from_expert(
+                ReentAnchorHandle {
+                    token: ReentToken(99),
+                },
+            )))),
+        };
+        let mut inner = super::VarEitherAnchor::<u32, ReentEngine> {
+            inner: shared.clone(),
+            val: Rc::new(ValOrAnchor::Anchor(old_anchor.clone())),
+            active_requested_anchor: Some(old_anchor),
+        };
+
+        let dirty_count = Rc::new(Cell::new(0));
+        let mut ctx = ReentCtx {
+            var_voa: var_voa.clone(),
+            dirty_count: dirty_count.clone(),
+            set_on_request: Some(777),
+            set_on_unrequest: None,
+            observed_get_in_request: Cell::new(None),
+            observed_get_in_unrequest: Cell::new(None),
+        };
+
+        // 切换 old_anchor -> new_anchor 期间在 unrequest/request 内重入 get() 与 set(777)：
+        // - 不得触发 BorrowMutError panic；
+        // - 并发 set(777) 必须保留（inner.val == Val(777) 且 output_stale == true）。
+        let poll =
+            <super::VarEitherAnchor<u32, ReentEngine> as AnchorInner<ReentEngine>>::poll_updated(
+                &mut inner, &mut ctx,
+            );
+        assert_eq!(poll, Poll::Updated);
+        assert!(
+            shared.borrow().output_stale,
+            "并发 set 后 output_stale 应保持 true"
+        );
+        match &*shared.borrow().val {
+            ValOrAnchor::Val(v) => assert_eq!(*v, 777),
+            ValOrAnchor::Anchor(_) => panic!("并发 set(777) 被意外覆盖"),
+        }
+        assert!(dirty_count.get() >= 1);
+
+        // 再次 poll 消费 Val(777)
+        let poll2 =
+            <super::VarEitherAnchor<u32, ReentEngine> as AnchorInner<ReentEngine>>::poll_updated(
+                &mut inner, &mut ctx,
+            );
+        assert_eq!(poll2, Poll::Updated);
+        assert_eq!(ctx.observed_get_in_unrequest.get(), Some(777));
+        assert!(!shared.borrow().output_stale);
+    }
+
+    #[test]
+    fn b8_var_either_pending_invalid_token_rollback_with_concurrent_set() {
+        use std::cell::{Cell, RefCell};
+        use std::collections::HashMap;
+        use std::rc::Rc;
+
+        use crate::expert::{
+            Anchor, AnchorHandle, AnchorInner, DirtyHandle, Engine as EngineTrait, Poll,
+            UpdateContext,
+        };
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+        struct RT(u64);
+        #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+        struct RH(RT);
+        impl AnchorHandle for RH {
+            type Token = RT;
+            fn token(&self) -> Self::Token {
+                self.0
+            }
+        }
+        #[derive(Clone)]
+        struct RDH(Rc<Cell<usize>>);
+        impl DirtyHandle for RDH {
+            fn mark_dirty(&self) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+        struct RE;
+        impl EngineTrait for RE {
+            type AnchorHandle = RH;
+            type DirtyHandle = RDH;
+            fn mount<I: AnchorInner<Self> + 'static>(_inner: I) -> Anchor<I::Output, Self> {
+                unreachable!()
+            }
+        }
+
+        struct RCtx {
+            var_voa: VarVOA<u32, RE>,
+            dirty_count: Rc<Cell<usize>>,
+            polls: HashMap<RT, Poll>,
+            set_on_token: Option<(RT, u32)>,
+        }
+        impl UpdateContext for RCtx {
+            type Engine = RE;
+            fn get<'out, 'slf, O: 'static>(&'slf self, _anchor: &Anchor<O, Self::Engine>) -> &'out O
+            where
+                'slf: 'out,
+            {
+                panic!("unexpected get")
+            }
+            fn request<O: 'static>(
+                &mut self,
+                anchor: &Anchor<O, Self::Engine>,
+                _necessary: bool,
+            ) -> Poll {
+                let _ = self.var_voa.get();
+                if let Some((tok, next_val)) = self.set_on_token {
+                    if anchor.token() == tok {
+                        self.set_on_token = None;
+                        self.var_voa.set(next_val);
+                    }
+                }
+                match self.polls.get(&anchor.token()) {
+                    Some(Poll::Updated) => Poll::Updated,
+                    Some(Poll::Unchanged) => Poll::Unchanged,
+                    Some(Poll::Pending) => Poll::Pending,
+                    Some(Poll::PendingInvalidToken) => Poll::PendingInvalidToken,
+                    None => Poll::Unchanged,
+                }
+            }
+            fn unrequest<O: 'static>(&mut self, _anchor: &Anchor<O, Self::Engine>) {
+                let _ = self.var_voa.get();
+            }
+            fn dirty_handle(&mut self) -> <Self::Engine as EngineTrait>::DirtyHandle {
+                RDH(self.dirty_count.clone())
+            }
+        }
+
+        let old_anchor: Anchor<u32, RE> = Anchor::new_from_expert(RH(RT(1)));
+        let bad_anchor: Anchor<u32, RE> = Anchor::new_from_expert(RH(RT(2)));
+
+        let shared = Rc::new(RefCell::new(super::VarEAShared::<u32, RE> {
+            dirty_handle: None,
+            dirty_handle_owner_id: None,
+            val: Rc::new(ValOrAnchor::Anchor(bad_anchor)),
+            output_stale: true,
+            pending_dirty: false,
+        }));
+        let var_voa = VarVOA::<u32, RE> {
+            inner: shared.clone(),
+            anchor: Rc::new(RefCell::new(Some(Anchor::new_from_expert(RH(RT(99)))))),
+        };
+        let mut inner = super::VarEitherAnchor::<u32, RE> {
+            inner: shared.clone(),
+            val: Rc::new(ValOrAnchor::Anchor(old_anchor.clone())),
+            active_requested_anchor: Some(old_anchor),
+        };
+
+        let mut ctx = RCtx {
+            var_voa: var_voa.clone(),
+            dirty_count: Rc::new(Cell::new(0)),
+            polls: HashMap::from([(RT(2), Poll::PendingInvalidToken), (RT(1), Poll::Unchanged)]),
+            set_on_token: Some((RT(2), 777)),
+        };
+
+        // Anchor(old) -> Anchor(bad) where bad returns PendingInvalidToken AND triggers concurrent set(777):
+        // - no BorrowMutError;
+        // - concurrent set(777) must NOT be overwritten by rollback to old_anchor;
+        // - output_stale remains true so next poll consumes Val(777).
+        let poll = <super::VarEitherAnchor<u32, RE> as AnchorInner<RE>>::poll_updated(&mut inner, &mut ctx);
+        assert_eq!(poll, Poll::Unchanged);
+        assert!(shared.borrow().output_stale);
+        match &*shared.borrow().val {
+            ValOrAnchor::Val(v) => assert_eq!(*v, 777),
+            ValOrAnchor::Anchor(_) => panic!("concurrent set(777) lost on PendingInvalidToken rollback"),
+        }
+
+        let poll2 = <super::VarEitherAnchor<u32, RE> as AnchorInner<RE>>::poll_updated(&mut inner, &mut ctx);
+        assert_eq!(poll2, Poll::Updated);
+        assert!(!shared.borrow().output_stale);
+    }
+
+    #[test]
+    fn b8_var_either_pending_anchor_then_concurrent_val_does_not_leak_necessary_child() {
+        use crate::singlethread::{Engine, ObservedState, Var};
+
+        // 1) Val(10) -> Anchor(slow_a): slow_a 首轮 Pending 并重入 voa.set(777)
+        {
+            let mut engine = Engine::new();
+            let voa = VarVOA::new(10u32);
+            let voa_watch = voa.watch();
+            engine.mark_observed(&voa_watch);
+            assert_eq!(engine.get(&voa_watch), 10);
+
+            let slow_trigger = Var::new(0u32);
+            let voa_for_slow = voa.clone();
+            let slow_a = slow_trigger.watch().map(move |v| {
+                if *v == 1 {
+                    voa_for_slow.set(777);
+                }
+                *v
+            });
+            // 先稳态一次，使 slow_a Ready 且 Unnecessary
+            assert_eq!(engine.get(&slow_a), 0);
+            assert_eq!(engine.check_observed(&slow_a), ObservedState::Unnecessary);
+
+            // 让 slow_a 处于 Needed/Pending 状态，再切 voa 到 slow_a
+            slow_trigger.set(1);
+            voa.set(slow_a.clone());
+
+            assert_eq!(engine.get(&voa_watch), 777);
+            assert_eq!(
+                engine.check_observed(&slow_a),
+                ObservedState::Unnecessary,
+                "Val -> Anchor(Pending) 后并发切回 Val(777) 不得泄漏 slow_a 为 Necessary"
+            );
+        }
+
+        // 2) Anchor(old_a) -> Anchor(slow_a): slow_a 首轮 Pending 并重入 voa.set(777)
+        {
+            let mut engine = Engine::new();
+            let old_var = Var::new(10u32);
+            let old_a = old_var.watch();
+            let voa = VarVOA::new(old_a.clone());
+            let voa_watch = voa.watch();
+            engine.mark_observed(&voa_watch);
+            assert_eq!(engine.get(&voa_watch), 10);
+            assert_eq!(engine.check_observed(&old_a), ObservedState::Necessary);
+
+            let slow_trigger = Var::new(0u32);
+            let voa_for_slow = voa.clone();
+            let slow_a = slow_trigger.watch().map(move |v| {
+                if *v == 1 {
+                    voa_for_slow.set(777);
+                }
+                *v
+            });
+            assert_eq!(engine.get(&slow_a), 0);
+            assert_eq!(engine.check_observed(&slow_a), ObservedState::Unnecessary);
+
+            slow_trigger.set(1);
+            voa.set(slow_a.clone());
+
+            assert_eq!(engine.get(&voa_watch), 777);
+            assert_eq!(
+                engine.check_observed(&old_a),
+                ObservedState::Unnecessary,
+                "old_a 必须变为 Unnecessary 且无二次 unrequest"
+            );
+            assert_eq!(
+                engine.check_observed(&slow_a),
+                ObservedState::Unnecessary,
+                "Anchor(old) -> Anchor(Pending) 后并发切回 Val(777) 不得泄漏 slow_a 为 Necessary"
+            );
+        }
     }
 }

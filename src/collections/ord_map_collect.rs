@@ -16,6 +16,13 @@ use crate::expert::{
 };
 use std::collections::BTreeSet;
 use std::panic::Location;
+use std::sync::OnceLock;
+
+#[inline]
+fn debug_collect_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| emg_debug_env::bool_lenient("ANCHORS_DEBUG_COLLECT"))
+}
 
 // ╔══════════════════════════════════════════════════════════════════════════════╗
 // ║ 从静态字典或迭代器直接构建 Anchor<OrdMap<..>>，内部统一走流式收集器以规避重入 ║
@@ -283,7 +290,7 @@ where
     }
 
     fn poll_updated<G: UpdateContext<Engine = E>>(&mut self, ctx: &mut G) -> Poll {
-        if emg_debug_env::bool_lenient("ANCHORS_DEBUG_COLLECT") {
+        if debug_collect_enabled() {
             println!(
                 "OrdMapCollectStream poll: dirty={} loc={:?}",
                 self.dirty, self.location
@@ -368,7 +375,7 @@ where
         let mut dict = OrdMap::with_pool(&pool);
         ready_entries.into_iter().collect_into(&mut dict);
 
-        if emg_debug_env::bool_lenient("ANCHORS_DEBUG_COLLECT") {
+        if debug_collect_enabled() {
             println!(
                 "OrdMapCollectStream 重建完成，条目={} loc={:?}",
                 dict.len(),
