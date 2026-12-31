@@ -199,6 +199,13 @@ pub trait Engine: 'static {
     fn is_engine_initialized() -> bool {
         false
     }
+
+    /// 仅当目标节点处于 `ObservedState::Unnecessary` 时，把目标节点及其 `Unnecessary` 父链
+    /// 从 `Ready` 转为 `Needed`（不入队 `recalc` FIFO）；若已存在观察者（或未初始化），返回 `false`
+    /// 由调用方走常规 `DirtyHandle::mark_dirty()`。
+    fn mark_pull_only_dirty(_token: <Self::AnchorHandle as AnchorHandle>::Token) -> bool {
+        false
+    }
 }
 
 /// Allows a node with non-Anchors inputs to manually mark itself as dirty. Each engine implements its own.
@@ -363,11 +370,14 @@ pub use ext::map_mut;
 pub use ext::refmap;
 pub use ext::then;
 pub use ext::update_observer;
+pub(crate) mod clock;
+pub use clock::PollClock;
 pub(crate) mod constant;
 mod var;
 mod var_val_or_anchor;
 pub use constant::Constant;
 use tracing::{debug, debug_span};
+pub(crate) use var::WeakVar;
 pub use var::Var;
 pub use var_val_or_anchor::{
     CastFromValOrAnchor, CastIntoValOrAnchor, ForceOpVOA, NotAnchorOrEA, ValOrAnchor, VarVOA,

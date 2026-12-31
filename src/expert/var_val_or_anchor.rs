@@ -626,6 +626,19 @@ impl<T: 'static, E: Engine> VarVOA<T, E> {
         inner.output_stale = true;
     }
 
+    /// 仅当新值与当前值不等时更新并标脏；相等时完全 no-op（不触发 ensure_mounted / mark_dirty / output_stale）。
+    pub fn set_if_changed(&self, val: impl Into<ValOrAnchor<T, E>>) -> bool
+    where
+        T: PartialEq,
+    {
+        let val = val.into();
+        if *self.inner.borrow().val == val {
+            return false;
+        }
+        self.set(val);
+        true
+    }
+
     /// Retrieves the last value set
     pub fn get(&self) -> Rc<ValOrAnchor<T, E>> {
         self.inner.borrow().val.clone()

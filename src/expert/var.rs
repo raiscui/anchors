@@ -4,8 +4,13 @@ use super::{
     Anchor, AnchorHandle, AnchorInner, DirtyHandle, Engine, OutputContext, Poll, UpdateContext,
     bind_or_verify_dirty_handle,
 };
-use std::{any::Any, cell::RefCell, fmt::Debug};
-use std::{fmt::Display, rc::Rc, sync::OnceLock};
+use std::{
+    any::Any,
+    cell::RefCell,
+    fmt::{Debug, Display},
+    rc::{Rc, Weak},
+    sync::OnceLock,
+};
 
 #[inline]
 fn debug_var_enabled() -> bool {
@@ -312,6 +317,18 @@ impl<T: 'static, E: Engine> Var<T, E> {
         inner.value_changed = true;
     }
 
+    /// 仅当新值与当前值不等时更新并标脏；相等时完全 no-op（不触发 ensure_mounted / mark_dirty）。
+    pub fn set_if_changed(&self, val: T) -> bool
+    where
+        T: PartialEq,
+    {
+        if *self.inner.borrow().val == val {
+            return false;
+        }
+        self.set(val);
+        true
+    }
+
     /// Retrieves the last value set
     pub fn get(&self) -> Rc<T> {
         self.inner.borrow().val.clone()
@@ -320,6 +337,67 @@ impl<T: 'static, E: Engine> Var<T, E> {
     pub fn watch(&self) -> Anchor<T, E> {
         // 惰性 mount(T3): watch 时确保代理已 mount, 返回共享 anchor。
         self.ensure_mounted()
+    }
+
+    /// 订阅并同时获取 `(Anchor<T, E>, WeakVar<T, E>)`；当所有强句柄 `Anchor` 释放后，`WeakVar` 自动失效。
+    pub(crate) fn watch_with_weak(&self) -> (Anchor<T, E>, WeakVar<T, E>) {
+        let anchor = self.ensure_mounted();
+        let weak = WeakVar {
+            inner: Rc::downgrade(&self.inner),
+            token: anchor.token(),
+        };
+        (anchor, weak)
+    }
+}
+
+pub(crate) struct WeakVar<T, E: Engine> {
+    inner: Weak<RefCell<VarShared<T, E>>>,
+    token: <E::AnchorHandle as AnchorHandle>::Token,
+}
+
+impl<T, E: Engine> Clone for WeakVar<T, E> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            token: self.token,
+        }
+    }
+}
+
+impl<T: 'static, E: Engine> WeakVar<T, E> {
+    #[inline]
+    pub(crate) fn is_alive(&self) -> bool {
+        self.inner.strong_count() > 0
+    }
+
+    /// 若底层 `VarAnchor` 仍存活且新值不同于当前值，则更新并标脏，返回 `Some(true)`；
+    /// 值相等返回 `Some(false)`；若所有强句柄已释放则返回 `None` 供调用方剪枝。
+    pub(crate) fn set_if_changed(&self, val: T) -> Option<bool>
+    where
+        T: PartialEq,
+    {
+        let inner_rc = self.inner.upgrade()?;
+        if *inner_rc.borrow().val == val {
+            return Some(false);
+        }
+        let mut inner = inner_rc.borrow_mut();
+        inner.val = Rc::new(val);
+        if inner.dirty_handle.is_none()
+            && let Some(handle) = <E as Engine>::fallback_dirty_handle(self.token)
+        {
+            inner.dirty_handle_owner_id = handle.owner_id();
+            inner.dirty_handle = Some(handle);
+        }
+        if let Some(waker) = &inner.dirty_handle {
+            waker.mark_dirty();
+            inner.pending_dirty = false;
+        } else if <E as Engine>::fallback_mark_dirty(self.token) {
+            inner.pending_dirty = false;
+        } else {
+            inner.pending_dirty = true;
+        }
+        inner.value_changed = true;
+        Some(true)
     }
 }
 

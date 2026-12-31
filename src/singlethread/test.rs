@@ -1130,3 +1130,52 @@ fn e_self_drop_during_poll_updated_increments_gc_skipped_and_reclaims() {
         assert_eq!(engine.metrics_snapshot().active_nodes, 0);
     }
 }
+
+#[test]
+fn debug_label_surfaces_in_node_info_dot_and_cleans_on_drop() {
+    use emg_hasher::indexmap::IndexMap;
+
+    let mut engine = Engine::new();
+    let v = Var::new(10u32);
+    let mapped = v.watch().map(|x| *x + 1);
+    assert_eq!(engine.get(&mapped), 11);
+
+    engine.set_debug_label(&mapped, "custom_mapped_node");
+    assert_eq!(
+        engine.debug_label(&mapped).as_deref(),
+        Some("custom_mapped_node")
+    );
+    assert_eq!(engine.graph.debug_labels_len(), 1);
+
+    // 1) Node::debug_info_text() 应包含自定义标签
+    let info_text = engine
+        .graph
+        .with(|g| g.get(mapped.token()).unwrap().debug_info_text());
+    assert!(
+        info_text.contains("custom_mapped_node"),
+        "debug_info_text 应包含自定义标签: {info_text}"
+    );
+
+    // 2) export_dot_from_tokens 应包含自定义标签
+    let dot = engine.export_dot_from_tokens(&[mapped.token()]);
+    assert!(
+        dot.contains("custom_mapped_node"),
+        "DOT 应包含自定义标签: {dot}"
+    );
+
+    // 3) export_dot_from_tokens_with_names 中调用方 names 优先级更高
+    let mut names: IndexMap<crate::singlethread::AnchorToken, String> = IndexMap::default();
+    names.insert(mapped.token(), "caller_override_name".to_string());
+    let dot_named = engine.export_dot_from_tokens_with_names(&[mapped.token()], &names);
+    assert!(dot_named.contains("caller_override_name"));
+    assert!(!dot_named.contains("custom_mapped_node"));
+
+    // 4) 节点 drop 回收后，NodeStore::remove 清理 debug_labels，且对死 token 设标签不泄漏
+    let dead_anchor = std::mem::ManuallyDrop::new(unsafe { std::ptr::read(&mapped) });
+    drop(mapped);
+    assert!(!engine.is_token_alive(dead_anchor.token()));
+    assert_eq!(engine.graph.debug_labels_len(), 0);
+    engine.set_debug_label(&dead_anchor, "should_not_leak");
+    assert_eq!(engine.debug_label(&dead_anchor), None);
+    assert_eq!(engine.graph.debug_labels_len(), 0);
+}

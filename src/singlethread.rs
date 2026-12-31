@@ -10,15 +10,19 @@ mod anchor_pool;
 mod generation;
 // 诊断设施快照的 re-export：graph2 为私有模块，宿主经此路径读取计数。
 mod graph2;
+mod keyed_memo;
 
 #[cfg(test)]
 mod test;
 
 use graph2::{Graph2, Graph2Guard, NodeGuard, NodeKey, RecalcState};
+pub use keyed_memo::KeyedMemo;
 #[cfg(debug_assertions)]
 use tracing::trace;
 
 pub use anchor_pool::AnchorPoolStatsSnapshot;
+pub use crate::collections::{KeyedDictVar, KeyedSelectorHub};
+pub use crate::expert::PollClock;
 pub use graph2::AnchorHandle;
 pub use graph2::EpochGuard;
 pub use graph2::NodeKey as AnchorToken;
@@ -220,6 +224,30 @@ impl crate::expert::Engine for Engine {
     ////////////////////////////////////////////////////////////////////////////////
     fn is_engine_initialized() -> bool {
         DEFAULT_MOUNTER.with(|mounter| mounter.borrow().is_some())
+    }
+
+    fn mark_pull_only_dirty(
+        token: <Self::AnchorHandle as crate::expert::AnchorHandle>::Token,
+    ) -> bool {
+        DEFAULT_MOUNTER.with(|mounter| {
+            let borrowed = mounter.borrow();
+            let Some(mounter) = borrowed.as_ref() else {
+                return false;
+            };
+            mounter.graph.with(|graph| {
+                let Some(node) = graph.get(token) else {
+                    return false;
+                };
+                if Self::check_observed_raw(node) != ObservedState::Unnecessary {
+                    return false;
+                }
+                if node.recalcing.get() {
+                    return false;
+                }
+                mark_unnecessary_pull_dirty(graph, node, &mounter.dirty_marks);
+                true
+            })
+        })
     }
 }
 
@@ -647,6 +675,25 @@ impl Engine {
         self.graph.with(|graph| graph.get(token).is_some())
     }
 
+    /// 为指定活节点设置可自定义的调试标签；若 token 已失效则忽略，避免泄漏侧表条目。
+    pub fn set_debug_label<O>(&self, anchor: &Anchor<O>, label: impl Into<String>) {
+        let token = anchor.token();
+        if !self.is_token_alive(token) {
+            return;
+        }
+        self.graph.set_debug_label(token.raw_token(), label.into());
+    }
+
+    /// 查询节点的可设置调试标签；若节点已失效或未设置标签则返回 `None`。
+    #[must_use]
+    pub fn debug_label<O>(&self, anchor: &Anchor<O>) -> Option<String> {
+        let token = anchor.token();
+        if !self.is_token_alive(token) {
+            return None;
+        }
+        self.graph.debug_label(token.raw_token())
+    }
+
     pub(crate) fn update_dirty_marks(&mut self) {
         #[cfg(debug_assertions)]
         trace!("update_dirty_marks");
@@ -1020,17 +1067,21 @@ impl Engine {
         self.graph.with(|graph| {
             while let Some(tok) = queue.pop_front() {
                 if let Some(node) = graph.get(tok) {
-                    // 生成节点标签：优先使用 debug 位置信息
+                    // 生成节点标签：优先使用自定义 debug_label，其次使用 debug 位置信息
                     let dbg = node.debug_info_of();
-                    let mut label = match dbg.location {
+                    let slot_token = node.slot_token.get();
+                    let base_label = match dbg.location {
                         Some((name, loc)) => {
                             // 例如："file.rs:123:45\nname"
                             format!("{}\n{}", loc, name)
                         }
                         None => dbg.to_display(),
                     };
+                    let mut label = match self.graph.debug_label(slot_token) {
+                        Some(custom) => format!("{custom}\n{base_label}"),
+                        None => base_label,
+                    };
                     let slot_id = format!("{:?}", tok.ptr).replace('"', "\\\"");
-                    let slot_token = node.slot_token.get();
                     let recalc = graph2::recalc_state(node);
                     label.push_str(&format!("\\nslot_id={slot_id}"));
                     label.push_str(&format!("\\ntoken={slot_token}"));
@@ -1125,13 +1176,17 @@ impl Engine {
             while let Some(tok) = queue.pop_front() {
                 if let Some(node) = graph.get(tok) {
                     let dbg = node.debug_info_of();
-                    let default_label = match dbg.location {
+                    let slot_token = node.slot_token.get();
+                    let base_label = match dbg.location {
                         Some((name, loc)) => format!("{}\n{}", loc, name),
                         None => dbg.to_display(),
                     };
+                    let default_label = match self.graph.debug_label(slot_token) {
+                        Some(custom) => format!("{custom}\n{base_label}"),
+                        None => base_label,
+                    };
                     let mut label = names.get(&tok).cloned().unwrap_or(default_label);
                     let slot_id = format!("{:?}", tok.ptr).replace('"', "\\\"");
-                    let slot_token = node.slot_token.get();
                     let recalc = graph2::recalc_state(node);
                     label.push_str(&format!("\\nslot_id={slot_id}"));
                     label.push_str(&format!("\\ntoken={slot_token}"));
@@ -1556,6 +1611,65 @@ fn mark_dirty0_impl<'a>(graph: Graph2Guard<'a>, next: NodeGuard<'a>, from_parent
             }
             RecalcState::Needed | RecalcState::Pending => {}
         }
+    }
+}
+
+/// 仅对处于 `ObservedState::Unnecessary` 的拉取链执行 `Ready -> Needed` 失效传播，
+/// 绝不把未观察节点推进 `recalc` FIFO（用于 `PollClock::tick` / `advance`）。
+fn mark_unnecessary_pull_dirty<'a>(
+    graph: Graph2Guard<'a>,
+    start: NodeGuard<'a>,
+    dirty_marks: &Rc<RefCell<Vec<NodeKey>>>,
+) {
+    let mut stack: Vec<NodeGuard<'a>> = Vec::new();
+    match graph2::recalc_state(start) {
+        RecalcState::Waiting => {
+            waiting_record_wake();
+            graph.queue_recalc(start);
+            return;
+        }
+        RecalcState::Ready => {
+            graph2::needs_recalc(start);
+            stack.push(start);
+        }
+        RecalcState::Needed | RecalcState::Pending => return,
+    }
+
+    while let Some(cur) = stack.pop() {
+        let child_key = cur.key();
+        cur.for_each_parent(|parent| {
+            if parent.recalcing.get() {
+                dirty_marks.borrow_mut().push(parent.key());
+                return;
+            }
+            if let Some(mut anchor_ptr) = unsafe { *parent.anchor.get() } {
+                unsafe { anchor_ptr.as_mut().dirty(&child_key) };
+            }
+            if Engine::check_observed_raw(parent) != ObservedState::Unnecessary
+                || graph2::recalc_state(parent) == RecalcState::Waiting
+            {
+                if graph2::recalc_state(parent) != RecalcState::Pending {
+                    waiting_record_wake();
+                    graph.queue_recalc(parent);
+                    let id = parent.key();
+                    parent.for_each_parent(|gp| {
+                        if gp.recalcing.get() {
+                            dirty_marks.borrow_mut().push(gp.key());
+                            return;
+                        }
+                        if let Some(mut anchor_ptr) = unsafe { *gp.anchor.get() } {
+                            unsafe { anchor_ptr.as_mut().dirty(&id) };
+                        }
+                        mark_dirty0_impl(graph, gp, true);
+                    });
+                }
+                return;
+            }
+            if graph2::recalc_state(parent) == RecalcState::Ready {
+                graph2::needs_recalc(parent);
+                stack.push(parent);
+            }
+        });
     }
 }
 

@@ -38,6 +38,12 @@ pub trait MultiAnchor<E: Engine>: Sized {
         Out: 'static,
         then::Then<Self::Target, Out, F, E>: AnchorInner<E, Output = Out>;
 
+    fn then_voa<F, Out>(self, f: F) -> Anchor<Out, E>
+    where
+        F: 'static,
+        Out: PartialEq + 'static,
+        then::ThenVoa<Self::Target, Out, F, E>: AnchorInner<E, Output = Out>;
+
     fn either<F, Out>(self, f: F) -> Anchor<Out, E>
     where
         F: 'static,
@@ -174,6 +180,27 @@ where
             f_anchor: None,
             location: Location::caller(),
             output_stale: true,
+        })
+    }
+
+    /// 与 `then` 类似，但闭包可直接返回 `ValOrAnchor<Out, E>`：
+    /// 返回 `Val(out)` 时直接内联存储，不额外挂载 `Constant` 节点。
+    #[track_caller]
+    pub fn then_voa<F, Out>(&self, f: F) -> Anchor<Out, E>
+    where
+        F: 'static,
+        Out: PartialEq + 'static,
+        then::ThenVoa<(Anchor<O1, E>,), Out, F, E>: AnchorInner<E, Output = Out>,
+    {
+        E::mount(then::ThenVoa {
+            anchors: (self.clone(),),
+            f,
+            current: None,
+            output_stale: true,
+            pending_input_updated: false,
+            switched_to_anchor: false,
+            degraded_on_invalid: false,
+            location: Location::caller(),
         })
     }
 
@@ -523,6 +550,25 @@ macro_rules! impl_tuple_ext {
                     f_anchor: None,
                     location: Location::caller(),
                     output_stale: true,
+                })
+            }
+
+            #[track_caller]
+            fn then_voa<F, Out>(self, f: F) -> Anchor<Out, E>
+            where
+                F: 'static,
+                Out: PartialEq + 'static,
+                then::ThenVoa<Self::Target, Out, F, E>: AnchorInner<E, Output=Out>,
+            {
+                E::mount(then::ThenVoa {
+                    anchors: ($(self.$num.clone(),)+),
+                    f,
+                    current: None,
+                    output_stale: true,
+                    pending_input_updated: false,
+                    switched_to_anchor: false,
+                    degraded_on_invalid: false,
+                    location: Location::caller(),
                 })
             }
 

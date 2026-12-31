@@ -10,6 +10,69 @@ use std::panic::Location;
 
 use super::ord_map_methods::Dict;
 
+impl<T, E> Anchor<Vector<T>, E>
+where
+    T: Clone + PartialEq + 'static,
+    E: Engine,
+{
+    /// 订阅 `Vector<T>` 的单个下标 `index`，带 `PartialEq` 截断：
+    /// 仅当该位置的值（含越界存在性）发生真实变化时才向下游传播 `Poll::Updated`。
+    #[track_caller]
+    pub fn select_index(&self, index: usize) -> Anchor<Option<T>, E> {
+        let mut initialized = false;
+        self.map_mut(None, move |out: &mut Option<T>, vec: &Vector<T>| {
+            let next = vec.get(index);
+            if !initialized {
+                initialized = true;
+                *out = next.cloned();
+                return true;
+            }
+            if out.as_ref() == next {
+                false
+            } else {
+                *out = next.cloned();
+                true
+            }
+        })
+    }
+
+    /// 订阅 `Vector<T>` 的区间切片 `range`，带 `PartialEq` 截断：
+    /// 超出长度的边界会自动钳位，仅当切片内容真实变化时才向下游传播 `Poll::Updated`。
+    #[track_caller]
+    pub fn select_slice(&self, range: std::ops::Range<usize>) -> Anchor<Vector<T>, E> {
+        let mut initialized = false;
+        self.map_mut(Vector::new(), move |out: &mut Vector<T>, vec: &Vector<T>| {
+            let len = vec.len();
+            let start = range.start.min(len);
+            let end = range.end.min(len);
+            let next_len = end.saturating_sub(start);
+            if !initialized {
+                initialized = true;
+                let mut next = Vector::new();
+                for item in vec.iter().skip(start).take(next_len) {
+                    next.push_back(item.clone());
+                }
+                *out = next;
+                return true;
+            }
+            if out.len() == next_len
+                && out
+                    .iter()
+                    .zip(vec.iter().skip(start).take(next_len))
+                    .all(|(a, b)| a == b)
+            {
+                return false;
+            }
+            let mut next = Vector::new();
+            for item in vec.iter().skip(start).take(next_len) {
+                next.push_back(item.clone());
+            }
+            *out = next;
+            true
+        })
+    }
+}
+
 type AnchorToken<E> = <<E as Engine>::AnchorHandle as AnchorHandle>::Token;
 
 impl<I, V, E> From<Anchor<Dict<I, Anchor<V, E>>, E>> for Anchor<Vector<V>, E>

@@ -3,9 +3,9 @@ use super::{AnchorDebugInfo, Generation, GenericAnchor};
 use super::{Engine, EngineContext};
 // P2-M1: 32bit 链接的空槽哨兵 (与 node_store 内 slotmap null idx 约定一致)。
 use node_store::NIL_IDX;
+use emg_hasher::std::HashMap;
 use std::backtrace::Backtrace;
 use std::cell::{Cell, RefCell, UnsafeCell};
-use std::collections::HashMap;
 use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::OnceLock;
@@ -626,6 +626,7 @@ mod node_store {
             super::dequeue_calc_by_ptr(graph, ptr);
 
             let deleted_token = guard.slot_token.get();
+            graph.debug_labels.borrow_mut().remove(&deleted_token);
             ////////////////////////////////////////////////////////////////////////////////
             // 关键改良：先把 anchor_slot 置 None，再 drop 旧 anchor
             //
@@ -821,6 +822,9 @@ pub struct Graph2 {
     /// 若未来 trace 需要长跑, 再在 remove 成功路径补清理。
     debug_info_sidecar: RefCell<HashMap<u64, AnchorDebugInfo>>,
 
+    /// 可设置的调试标签侧表（slot_token -> label），随 `NodeStore::remove` 自动清理，零 `Node` 体积开销。
+    debug_labels: RefCell<HashMap<u64, String>>,
+
     /// P2-M2: SoA 邻接区 — clean_parents 慢路径条目的全局 bump 追加区。
     ///
     /// - per-node `RefCell<Vec<ParentLink>>` (Node 内 32B + 独立堆分配) →
@@ -931,9 +935,16 @@ impl Node {
         }
     }
 
-    /// 日志用的文本形态 (等价于旧 `debug_info.get()._to_string()`)。
+    /// 日志用的文本形态 (等价于旧 `debug_info.get()._to_string()`)，若设置了自定义标签则前置显示。
     pub fn debug_info_text(&self) -> String {
-        self.debug_info_of().to_display()
+        let base = self.debug_info_of().to_display();
+        let graph = unsafe { &*self.ptrs.graph };
+        let labels = graph.debug_labels.borrow();
+        if let Some(label) = labels.get(&self.slot_token.get()) {
+            format!("{label} ({base})")
+        } else {
+            base
+        }
     }
 }
 
@@ -2275,6 +2286,21 @@ impl Graph2 {
         }
     }
 
+    #[inline]
+    pub fn set_debug_label(&self, slot_token: u64, label: String) {
+        self.debug_labels.borrow_mut().insert(slot_token, label);
+    }
+
+    #[inline]
+    pub fn debug_label(&self, slot_token: u64) -> Option<String> {
+        self.debug_labels.borrow().get(&slot_token).cloned()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn debug_labels_len(&self) -> usize {
+        self.debug_labels.borrow().len()
+    }
+
     fn enqueue_free_retry(&self, ptr: NodePtr) {
         let guard = unsafe { ptr.lookup_unchecked() };
         let flags = guard.free_flags.get();
@@ -2466,7 +2492,8 @@ impl Graph2 {
             recalc_tail: Cell::new(NIL_IDX),
             still_alive: Rc::new(Cell::new(true)),
             free_head: Box::new(Cell::new(NIL_IDX)),
-            debug_info_sidecar: RefCell::new(HashMap::new()),
+            debug_info_sidecar: RefCell::new(HashMap::default()),
+            debug_labels: RefCell::new(HashMap::default()),
             // P2-M2: SoA 邻接区 (lazy 增长, 空图零分配)。
             parent_links_arena: RefCell::new(Vec::new()),
             children_ids_arena: RefCell::new(Vec::new()),

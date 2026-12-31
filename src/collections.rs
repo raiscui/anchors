@@ -9,3 +9,4 @@ mod rope;
 mod smallvec;
 pub mod vector;
 pub mod vector_voa;
+pub use ord_map_methods::{Dict, KeyedDictVar, KeyedSelectorHub};

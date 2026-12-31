@@ -1,11 +1,13 @@
 use tracing::debug;
 
 use crate::{
-    expert::MultiAnchor,
+    expert::{Anchor, Engine, MultiAnchor, Var, WeakVar},
     im_rc::{OrdMap, ordmap::DiffItem},
+    singlethread::Engine as SinglethreadEngine,
 };
+use smallvec::SmallVec;
+use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
-use crate::expert::{Anchor, Engine};
 pub type Dict<K, V> = OrdMap<K, V>;
 
 impl<E: Engine, K: Ord + Clone + PartialEq + 'static, V: Clone + PartialEq + 'static>
@@ -314,6 +316,321 @@ where
 
             did_update
         })
+    }
+
+    /// 订阅 `Dict<K, V>` 中的单个 key，输出 `Anchor<Option<V>, E>`，并带 `PartialEq` 截断：
+    /// 仅当该 key 对应的值（含存在性）发生真实变化时才向下游传播 `Poll::Updated`。
+    #[track_caller]
+    pub fn select_key(&self, key: K) -> Anchor<Option<V>, E> {
+        let mut initialized = false;
+        self.map_mut(None, move |out: &mut Option<V>, dict: &Dict<K, V>| {
+            let next = dict.get(&key);
+            if !initialized {
+                initialized = true;
+                *out = next.cloned();
+                return true;
+            }
+            if out.as_ref() == next {
+                false
+            } else {
+                *out = next.cloned();
+                true
+            }
+        })
+    }
+}
+
+struct KeyedDictVarInner<K, V, E: Engine> {
+    dict: Dict<K, V>,
+    subs: BTreeMap<K, SmallVec<[WeakVar<Option<V>, E>; 1]>>,
+    next_prune_at: usize,
+}
+
+/// 持有 `Dict<K, V>` 的细粒度 keyed 数据源：
+/// - 写入时用 `OrdMap::diff` 仅定位发生变化的 key；
+/// - 只对有活跃 `Weak` 订阅者的变化 key 调用 `set_if_changed`，避免全图 `O(N)` `poll_unchanged` 扇出；
+/// - 下游持有的是标准 per-key `Var<Option<V>, E>` 派生锚，`engine.get` 100% pull 安全且无需额外 stabilize 轮次；
+/// - 所有订阅者释放 `Anchor<Option<V>, E>` 后，对应 `Weak` 句柄自动失效并在 diff/剪枝时回收。
+pub struct KeyedDictVar<K, V, E: Engine = SinglethreadEngine> {
+    inner: Rc<RefCell<KeyedDictVarInner<K, V, E>>>,
+}
+
+impl<K, V, E: Engine> Clone for KeyedDictVar<K, V, E> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+        }
+    }
+}
+
+fn prune_subs_map<K: Ord, V: 'static, E: Engine>(
+    subs: &mut BTreeMap<K, SmallVec<[WeakVar<Option<V>, E>; 1]>>,
+) -> usize {
+    let mut removed = 0usize;
+    subs.retain(|_, list| {
+        let before = list.len();
+        list.retain(|w| w.is_alive());
+        removed += before - list.len();
+        !list.is_empty()
+    });
+    removed
+}
+
+impl<K, V, E> KeyedDictVar<K, V, E>
+where
+    K: Ord + Clone + 'static,
+    V: Clone + PartialEq + 'static,
+    E: Engine,
+{
+    pub fn new(initial: Dict<K, V>) -> Self {
+        Self {
+            inner: Rc::new(RefCell::new(KeyedDictVarInner {
+                dict: initial,
+                subs: BTreeMap::new(),
+                next_prune_at: 64,
+            })),
+        }
+    }
+
+    pub fn get(&self) -> Dict<K, V> {
+        self.inner.borrow().dict.clone()
+    }
+
+    pub fn watch_key(&self, key: K) -> Anchor<Option<V>, E> {
+        let mut inner = self.inner.borrow_mut();
+        let initial = inner.dict.get(&key).cloned();
+        let var = Var::<Option<V>, E>::new(initial);
+        let (anchor, weak) = var.watch_with_weak();
+        let list = inner.subs.entry(key).or_default();
+        list.retain(|w| w.is_alive());
+        list.push(weak);
+        if inner.subs.len() >= inner.next_prune_at {
+            let _ = prune_subs_map(&mut inner.subs);
+            inner.next_prune_at = (inner.subs.len() * 2).max(64);
+        }
+        anchor
+    }
+
+    pub fn set(&self, next: Dict<K, V>) {
+        let _ = self.set_if_changed(next);
+    }
+
+    pub fn set_if_changed(&self, next: Dict<K, V>) -> bool {
+        let mut inner = self.inner.borrow_mut();
+        if inner.dict == next {
+            return false;
+        }
+        let inner_mut = &mut *inner;
+        let old = std::mem::replace(&mut inner_mut.dict, next);
+        Self::dispatch_diff(&old, &inner_mut.dict, &mut inner_mut.subs);
+        true
+    }
+
+    pub fn update<R>(&self, f: impl FnOnce(&mut Dict<K, V>) -> R) -> R {
+        let mut inner = self.inner.borrow_mut();
+        let inner_mut = &mut *inner;
+        let old = inner_mut.dict.clone();
+        let res = f(&mut inner_mut.dict);
+        if old != inner_mut.dict {
+            Self::dispatch_diff(&old, &inner_mut.dict, &mut inner_mut.subs);
+        }
+        res
+    }
+
+    pub fn insert(&self, key: K, val: V) -> Option<V> {
+        let mut inner = self.inner.borrow_mut();
+        let prev = inner.dict.insert(key.clone(), val.clone());
+        if prev.as_ref() != Some(&val) {
+            if let Some(list) = inner.subs.get_mut(&key) {
+                list.retain(|w| w.set_if_changed(Some(val.clone())).is_some());
+                if list.is_empty() {
+                    inner.subs.remove(&key);
+                }
+            }
+        }
+        prev
+    }
+
+    pub fn remove(&self, key: &K) -> Option<V> {
+        let mut inner = self.inner.borrow_mut();
+        let prev = inner.dict.remove(key);
+        if prev.is_some() {
+            if let Some(list) = inner.subs.get_mut(key) {
+                list.retain(|w| w.set_if_changed(None).is_some());
+                if list.is_empty() {
+                    inner.subs.remove(key);
+                }
+            }
+        }
+        prev
+    }
+
+    pub fn prune_dead(&self) -> usize {
+        let mut inner = self.inner.borrow_mut();
+        prune_subs_map(&mut inner.subs)
+    }
+
+    pub fn subscribed_len(&self) -> usize {
+        let mut inner = self.inner.borrow_mut();
+        let _ = prune_subs_map(&mut inner.subs);
+        inner.subs.len()
+    }
+
+    fn dispatch_diff(
+        old: &Dict<K, V>,
+        next: &Dict<K, V>,
+        subs: &mut BTreeMap<K, SmallVec<[WeakVar<Option<V>, E>; 1]>>,
+    ) {
+        if subs.is_empty() {
+            return;
+        }
+        let mut dead_keys: Vec<K> = Vec::new();
+        for item in old.diff(next) {
+            match item {
+                DiffItem::Add(k, v) | DiffItem::Update { new: (k, v), .. } => {
+                    if let Some(list) = subs.get_mut(k) {
+                        let val = Some(v.clone());
+                        list.retain(|w| w.set_if_changed(val.clone()).is_some());
+                        if list.is_empty() {
+                            dead_keys.push(k.clone());
+                        }
+                    }
+                }
+                DiffItem::Remove(k, _) => {
+                    if let Some(list) = subs.get_mut(k) {
+                        list.retain(|w| w.set_if_changed(None).is_some());
+                        if list.is_empty() {
+                            dead_keys.push(k.clone());
+                        }
+                    }
+                }
+            }
+        }
+        for k in dead_keys {
+            subs.remove(&k);
+        }
+    }
+}
+
+struct KeyedSelectorHubInner<K, V, E: Engine> {
+    source: Anchor<Dict<K, V>, E>,
+    last_snapshot: Option<Dict<K, V>>,
+    subs: BTreeMap<K, SmallVec<[WeakVar<Option<V>, E>; 1]>>,
+    next_prune_at: usize,
+}
+
+/// 挂接在任意上游 `Anchor<Dict<K, V>, E>` 上的细粒度 key 选择器枢纽：
+/// - 消费侧通过 `watch_key(k)` 获得 per-key `Anchor<Option<V>, E>`；
+/// - 驱动方在需要同步时调用 `sync(&mut Engine)`，内部用 `OrdMap::diff` 仅把变化且有活跃订阅者的 key 标脏，
+///   同时清理已释放的 `Weak` 订阅槽。
+pub struct KeyedSelectorHub<K, V, E: Engine = SinglethreadEngine> {
+    inner: Rc<RefCell<KeyedSelectorHubInner<K, V, E>>>,
+}
+
+impl<K, V, E: Engine> Clone for KeyedSelectorHub<K, V, E> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+        }
+    }
+}
+
+impl<K, V, E> KeyedSelectorHub<K, V, E>
+where
+    K: Ord + Clone + 'static,
+    V: Clone + PartialEq + 'static,
+    E: Engine,
+{
+    pub fn new(source: Anchor<Dict<K, V>, E>) -> Self {
+        Self {
+            inner: Rc::new(RefCell::new(KeyedSelectorHubInner {
+                source,
+                last_snapshot: None,
+                subs: BTreeMap::new(),
+                next_prune_at: 64,
+            })),
+        }
+    }
+
+    pub fn source(&self) -> Anchor<Dict<K, V>, E> {
+        self.inner.borrow().source.clone()
+    }
+
+    pub fn watch_key(&self, key: K) -> Anchor<Option<V>, E> {
+        let mut inner = self.inner.borrow_mut();
+        let initial = inner
+            .last_snapshot
+            .as_ref()
+            .and_then(|d| d.get(&key))
+            .cloned();
+        let var = Var::<Option<V>, E>::new(initial);
+        let (anchor, weak) = var.watch_with_weak();
+        let list = inner.subs.entry(key).or_default();
+        list.retain(|w| w.is_alive());
+        list.push(weak);
+        if inner.subs.len() >= inner.next_prune_at {
+            let _ = prune_subs_map(&mut inner.subs);
+            inner.next_prune_at = (inner.subs.len() * 2).max(64);
+        }
+        anchor
+    }
+
+    pub fn prune_dead(&self) -> usize {
+        let mut inner = self.inner.borrow_mut();
+        prune_subs_map(&mut inner.subs)
+    }
+
+    pub fn subscribed_len(&self) -> usize {
+        let mut inner = self.inner.borrow_mut();
+        let _ = prune_subs_map(&mut inner.subs);
+        inner.subs.len()
+    }
+}
+
+impl<K, V> KeyedSelectorHub<K, V, SinglethreadEngine>
+where
+    K: Ord + Clone + 'static,
+    V: Clone + PartialEq + 'static,
+{
+    /// 从上游 `source` 拉取最新 `Dict<K, V>`，通过 `OrdMap::diff` 仅更新发生变化的活跃订阅 key，
+    /// 并修剪已 drop 的弱订阅句柄。
+    pub fn sync(&self, engine: &mut SinglethreadEngine) -> bool {
+        let source = self.inner.borrow().source.clone();
+        let current = engine.get(&source);
+        let mut inner = self.inner.borrow_mut();
+        let mut changed = false;
+        match inner.last_snapshot.take() {
+            Some(old) => {
+                if old != current {
+                    changed = true;
+                    KeyedDictVar::<K, V, SinglethreadEngine>::dispatch_diff(
+                        &old,
+                        &current,
+                        &mut inner.subs,
+                    );
+                }
+            }
+            None => {
+                changed = true;
+                let mut dead_keys: Vec<K> = Vec::new();
+                for (k, list) in inner.subs.iter_mut() {
+                    let val = current.get(k).cloned();
+                    list.retain(|w| w.set_if_changed(val.clone()).is_some());
+                    if list.is_empty() {
+                        dead_keys.push(k.clone());
+                    }
+                }
+                for k in dead_keys {
+                    inner.subs.remove(&k);
+                }
+            }
+        }
+        inner.last_snapshot = Some(current);
+        if inner.subs.len() >= inner.next_prune_at {
+            let _ = prune_subs_map(&mut inner.subs);
+            inner.next_prune_at = (inner.subs.len() * 2).max(64);
+        }
+        changed
     }
 }
 
