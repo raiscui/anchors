@@ -389,6 +389,70 @@ fn then_voa_inline_val_zero_constant_mount_and_branch_switching() {
     assert_eq!(engine.get(&multi), 21);
 }
 
+fn check_then_voa_input_alias(switch_to_anchor: bool) {
+    let mut engine = Engine::new();
+    let source = Var::new(0u32);
+    let source_watch = source.watch();
+    let scale = Var::new(10u32).watch();
+    let separate = Var::new(100u32);
+    let separate_watch = separate.watch();
+    let combined = (&scale, &source_watch).then_voa({
+        let source_watch = source_watch.clone();
+        let separate_watch = separate_watch.clone();
+        move |scale, source| match *source {
+            0 | 1 | 5 | 6 => ValOrAnchor::Anchor(source_watch.clone()),
+            2 if switch_to_anchor => ValOrAnchor::Anchor(separate_watch.clone()),
+            4 => ValOrAnchor::Anchor(separate_watch.clone()),
+            value => ValOrAnchor::Val(value * scale),
+        }
+    });
+    engine.mark_observed(&combined);
+    assert_eq!(engine.get(&combined), 0);
+    source.set(1);
+    assert_eq!(engine.get(&combined), 1);
+    source.set(2);
+    assert_eq!(
+        engine.get(&combined),
+        if switch_to_anchor { 100 } else { 20 }
+    );
+    source.set(3);
+    assert_eq!(engine.get(&combined), 30);
+    assert_eq!(
+        engine.check_observed(&source_watch),
+        ObservedState::Necessary
+    );
+    assert_eq!(
+        engine.check_observed(&separate_watch),
+        ObservedState::Unnecessary
+    );
+
+    separate.set(101);
+    source.set(4);
+    assert_eq!(engine.get(&combined), 101);
+    assert_eq!(
+        engine.check_observed(&separate_watch),
+        ObservedState::Necessary
+    );
+    source.set(5);
+    assert_eq!(engine.get(&combined), 5);
+    assert_eq!(
+        engine.check_observed(&separate_watch),
+        ObservedState::Unnecessary
+    );
+    source.set(6);
+    assert_eq!(engine.get(&combined), 6);
+}
+
+#[test]
+fn then_voa_keeps_input_alias_when_switching_to_value() {
+    check_then_voa_input_alias(false);
+}
+
+#[test]
+fn then_voa_keeps_input_alias_when_switching_to_another_anchor() {
+    check_then_voa_input_alias(true);
+}
+
 #[test]
 fn var_and_var_voa_set_if_changed_noop_and_preserves_default_set() {
     let mut engine = Engine::new();
