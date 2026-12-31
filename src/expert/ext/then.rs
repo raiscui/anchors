@@ -1941,6 +1941,7 @@ macro_rules! impl_tuple_then_voa {
 
                     if should_eval {
                         let next = (self.f)($(ctx.get(&self.anchors.$num)),+);
+                        let is_input = |token| $(self.anchors.$num.token() == token)||+;
                         match (&self.current, &next) {
                             (None, ValOrAnchor::Val(_)) => {
                                 self.current = Some(next);
@@ -1954,7 +1955,9 @@ macro_rules! impl_tuple_then_voa {
                                 return if changed { Poll::Updated } else { Poll::Unchanged };
                             }
                             (Some(ValOrAnchor::Anchor(old_a)), ValOrAnchor::Val(_)) => {
-                                ctx.unrequest(old_a);
+                                if !is_input(old_a.token()) {
+                                    ctx.unrequest(old_a);
+                                }
                                 self.current = Some(next);
                                 self.switched_to_anchor = false;
                                 return Poll::Updated;
@@ -1995,7 +1998,9 @@ macro_rules! impl_tuple_then_voa {
                                         self.degraded_on_invalid = true;
                                         return ctx.request(old_a, true);
                                     }
-                                    ctx.unrequest(old_a);
+                                    if !is_input(old_a.token()) {
+                                        ctx.unrequest(old_a);
+                                    }
                                     if new_poll.is_waiting() {
                                         self.switched_to_anchor = true;
                                         self.current = Some(next);
